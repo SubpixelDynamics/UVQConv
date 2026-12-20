@@ -3,7 +3,21 @@ name: UVQConv CI
 on:
   push:
     branches: [main]
+    # Build source, scripts, tests and binary inputs. Docs and CI metadata skip CI.
+    paths: &build_inputs
+      - '**/*.c'
+      - '**/*.cpp'
+      - '**/*.h'
+      - '**/*.hpp'
+      - '**/*.inl'
+      - '**/*.rc'
+      - '**/*.py'
+      - '**/*.cmd'
+      - '**/*.BAT'
+      - '**/*.bat'
+      - '**/*.ps1'
   pull_request:
+    paths: *build_inputs
   workflow_dispatch:
 
 permissions:
