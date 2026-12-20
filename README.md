@@ -6,6 +6,10 @@ These compressed textures use less video memory. UVQConv writes a separate
 `.VQT` file for each converted texture and leaves the original game packages
 unchanged.
 
+See the conversion results and known limitations for
+[Unreal Gold and Unreal 226f](UNREAL-COVERAGE.md) and
+[Unreal Tournament (1999)](UT-COVERAGE.md).
+
 ## Download
 
 Download the `UVQConv-Windows-*.zip` file from
