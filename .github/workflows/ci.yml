@@ -28,3 +28,31 @@ jobs:
             UVQConv-x86.exe
             UVQConv-x64.exe
             UVQCONV-WIN10.BAT
+
+  release:
+    needs: windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish tested binaries for this push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="main-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:8}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          gh run download "$GITHUB_RUN_ID" --name UVQConv-Windows --dir UVQConv-Windows
+          (cd UVQConv-Windows && zip -q -X "../UVQConv-Windows-$tag.zip" UVQConv-x86.exe UVQConv-x64.exe UVQCONV-WIN10.BAT)
+          sha256sum *.zip > SHA256SUMS.txt
+          gh release create "$tag" *.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "UVQConv main build $GITHUB_RUN_NUMBER" \
+            --notes "Extract both Windows executables and the launcher into the same directory. Built from $GITHUB_SHA."

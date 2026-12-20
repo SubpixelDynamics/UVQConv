@@ -7,6 +7,11 @@ for parser limits and remaining game tests.
 
 ## Convert textures
 
+Download the ZIP from [GitHub Releases](https://github.com/SubpixelDynamics/UVQConv/releases).
+Each successful build on a main push gets a separate release tagged with
+the workflow run number and short commit ID. Verify the downloads against
+`SHA256SUMS.txt`. Pull requests and manual runs do not publish releases.
+
 Use a modern Windows machine. Extract the **UVQConv-Windows** artifact and
 keep both executables beside the launcher. Work on a copy of the game tree
 or back up existing sidecars before converting.
