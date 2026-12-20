@@ -1,73 +1,79 @@
-# UVQConv 2.9 source candidate for UT
+# Unreal Tournament (1999) texture coverage
 
-The package counts below come from static inspection. Synthetic tests cover
-version 69 parsing. Full game coverage remains unverified.
+UVQConv 2.9 converted **6,674 of 6,895 textures (96.8%)** in a Windows
+test of one Unreal Tournament installation. The x86 and x64 builds produced
+identical files. Of the 221 textures skipped, 219 were too small to benefit
+from compression.
 
-## What the install contains
+If you converted your game with 2.8, [run UVQConv again](README.md#convert-textures)
+to include newly supported textures and correct transparency in existing
+files. CIFDrv can still read the older `.VQT` files.
 
-The top-level System/*.u, Textures/*.utx and Maps/*.unr headers included
-66 v69 packages. UVQConv 2.8 rejected these at the summary gate. Some
-contain no textures. Counts below are serialized Texture exports from
-selected packages, before size, palette, format and other eligibility checks.
-They are neither conversion results nor a forecast for the reported ~5,500 targets.
+## Conversion results
 
-| Package | Version | Exports | Relevant records |
-| --- | ---: | ---: | --- |
-| UTMenu.u | 69 | 103 | 35 bMasked tags |
-| UMenu.u | 69 | 107 | 16 bMasked tags |
-| UWindow.u | 69 | 39 | 23 bMasked tags |
-| Botpack.u | 69 | 772 | 746 three-byte Palette references, including HudElements1 |
-| UWindowFonts.utx | 68 | 34 | 33 bMasked tags |
-| LadderFonts.utx | 68 | 18 | 17 bMasked tags |
-| CTF-Coret.unr | 68 | 2 | Includes Screenshot |
-| Coret_FX.utx | 68 | 44 | A_Wal2 has a native P8 chain |
-| DecayedS.utx | 68 | 336 | Includes float frame rates |
-| FractalFX.utx | 68 | 13 | 12 bHasComp tags |
-| PlayrShp.utx | 61 | 177 | Includes float frame rates |
+The test used copies of 276 packages from `System`, `Textures`, `Maps` and
+`Music`. The counts below come from the 2.8 and 2.9 builds tested on
+20 December 2026. Your totals depend on the installed packages and add-ons.
 
-Coret's own package and Coret_FX already pass the version gate. Inspect
-external packages separately. Other names in the map include CTF, Detail,
-GenFluid, ShaneSky and SkyBox. No causal link to the precaching GPF or
-menu VRAM errors has been established.
+| Version | Textures found | Converted | Skipped | Packages that failed to load |
+| --- | ---: | ---: | ---: | ---: |
+| 2.8 (x64) | 5,517 | 5,214 | 303 | 66 |
+| 2.9 (x86 or x64) | 6,895 | 6,674 | 221 | 11 |
 
-## Reader changes and limits
+UVQConv counts stored textures in packages it can read. Version 2.9 reads
+version 69 packages, including the main menu and Botpack. It produced
+1,460 additional files and retained every texture converted by 2.8.
+Of the 5,214 existing files, 4,739 stayed byte-for-byte identical and
+475 gained the transparency flag for masked textures.
 
-References under the UT432 public SDK
-include Core/Inc/UnObjVer.h (69), UnLinker.h (GUID and generations from
-68), UnNames.h (property types), UnTemplate.h (lazy offsets after 61)
-and Engine/Inc/UnTex.h (FMipmap, Mips and CompMips).
+## Coverage by package
 
-* Bound generations by available header bytes. Engine.u has 17. Prefer
-  NUL-terminated names through v63 independently of lazy mip offsets.
-* Read size-prefixed compact references (55 03 in hexadecimal), skip
-  four-byte floats and interpret D3 00 as true with zero payload. This
-  also affects older Unreal textures with these tags. The VQT layout and
-  RGB565 encoder are unchanged. Older sidecars remain readable. A sidecar
-  previously encoded as opaque may need selective regeneration to carry
-  the corrected chroma flag. No blanket Unreal reconversion is required.
-* For bHasComp with CompFormat=3, use native pixels only. Require matching
-  counted chains, lazy offsets, byte sizes, dimensions and exact export end.
-  FractalFX.jptrim2A_01 has nine P8 and nine DXT1 levels. The 2x2 and
-  1x1 compressed levels each occupy one eight-byte block.
-* Native DXT1, RGB8, unknown formats, unsupported or malformed companion
-  pairs, missing palettes and unrecognized layouts remain skips. Only
-  serialized Texture exports are queued. Procedural subclasses are outside
-  that scan. Realtime, parametric, empty, over-1024, under-8 on either axis
-  and uneconomical textures stay on the existing fallback path.
+These results cover selected packages from the 2.9 test. The masked column
+counts converted textures that use transparency.
 
-## Verification deferred until optimized 86Box
+| Package | Found | Converted | Skipped | Masked |
+| --- | ---: | ---: | ---: | ---: |
+| `UTMenu.u` | 103 | 97 | 6 | 29 |
+| `UMenu.u` | 107 | 35 | 72 | 12 |
+| `UWindow.u` | 39 | 18 | 21 | 14 |
+| `UWindowFonts.utx` | 34 | 33 | 1 | 33 |
+| `LadderFonts.utx` | 18 | 17 | 1 | 17 |
+| `Botpack.u` | 772 | 757 | 15 | 60 |
+| `CTF-Coret.unr` | 2 | 2 | 0 | 0 |
+| `Coret_FX.utx` | 44 | 44 | 0 | 0 |
+| `DecayedS.utx` | 336 | 334 | 2 | 10 |
+| `FractalFX.utx` | 13 | 13 | 0 | 0 |
+| `PlayrShp.utx` | 177 | 177 | 0 | 0 |
 
-1. Build both architectures in a spare source copy. Run tests/package.py
-   from the repository root with both new executables. Compare
-   the v68 RGB16 fixture and legacy Unreal v61/v68 outputs against 2.8,
-   accounting for intentional mask and eligibility changes.
-2. Use scratch copies of the packages above and their palette dependencies.
-   Compare per-package counts and skip reasons. Check Botpack.HudElements1,
-   masked font pages and the FractalFX pair. Include damaged length, count,
-   dimension and offset cases that must produce no sidecar.
-3. Inspect generated sidecars with CIFDrv's tests/pixelcheck.py against a scratch
-   System folder using an x86 VC6 shell, Python 3, NumPy and Pillow.
-   Confirm mask flags, transparent index zero, opaque black and colour.
-4. Keep runtime evidence separate. Compare menu and Coret registration,
-   fallback and eviction counters at 640x480 with 2 MiB and the reported
-   400x300 with 3 MiB. Track the GPF in the renderer investigation.
+## Skipped textures and package failures
+
+| Count | Reason |
+| ---: | --- |
+| 219 | The texture measured less than 8 pixels on either axis, or its compressed mip chain would use at least as much memory as RGB1555. |
+| 1 | `CTF-EpicBoy.Screenshot` declared a 256 × 256 image with no pixel data. The separate `CTF-EpicBoy.X.Screenshot` converted successfully. |
+| 1 | `Soldierskins.Gard5Ivan` stored only DXT1 pixels. UVQConv can use the original pixels when a package also includes a DXT1 copy, as in `FractalFX.utx`. |
+
+The 11 package failures were separate from these skips. UVQConv could
+not read seven ACE and four NPLoaderLL packages. An independent inspection
+of all 2,409 objects in those packages found **no texture exports**.
+Five ACE packages referenced an external logo. None stored the image.
+
+For other failures, check `System\UVQConv.log` and follow the
+[package diagnostics instructions](README.md#troubleshooting).
+
+## Image quality and memory use
+
+| Check | Result |
+| --- | --- |
+| File comparison | All 6,674 filenames and SHA-256 hashes matched across x86 and x64. |
+| Transparency | All 13,435,904 base-level pixels in 738 masked textures matched the source transparency. |
+| Colour | Mean absolute error was 4.87 per channel on a 0–255 scale across 218,697,728 base-level pixels, compared with the source colours after normalization and RGB565 conversion. |
+| Simulated uploads | Both CIFDrv storage modes reproduced the codebook and base-level index data for every converted texture. |
+
+The 150 converted textures in `UTMenu.u`, `UMenu.u` and `UWindow.u`
+totalled 1.53 MiB in VQ format, including codebooks, compared with
+9.90 MiB in RGB1555. Both figures cover the largest mip level only.
+
+The tests ran on Windows without launching the game. These totals do
+not measure how much video memory the menu uses at once. Menu rendering
+and map loading on Rage Pro hardware remain unverified by these tests.
