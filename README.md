@@ -1,63 +1,77 @@
 # UVQConv
 
-Convert Unreal Gold and Unreal Tournament textures to ATI Rage Pro vector
-quantization sidecars for CIFDrv. Version 2.9 is a development candidate
-with support for reading UT package version 69. See [UT coverage](UT-COVERAGE.md)
-for parser limits and remaining game tests.
+UVQConv converts textures from Unreal Gold and Unreal Tournament (1999) into
+vector-quantized textures for the CIFDrv renderer on ATI Rage Pro cards.
+These compressed textures use less video memory. UVQConv writes a separate
+`.VQT` file for each converted texture and leaves the original game packages
+unchanged.
+
+## Download
+
+Download the `UVQConv-Windows-*.zip` file from
+[GitHub Releases](https://github.com/SubpixelDynamics/UVQConv/releases).
+Extract all three files into one folder on a Windows PC. The launcher
+selects the x86 or x64 executable automatically.
+
+You need a copy of the game files to run the converter. To use the textures
+in the game, you also need CIFDrv, which is available separately.
 
 ## Convert textures
 
-Download the ZIP from [GitHub Releases](https://github.com/SubpixelDynamics/UVQConv/releases).
-Each successful build on a main push gets a separate release tagged with
-the workflow run number and short commit ID. Verify the downloads against
-`SHA256SUMS.txt`. Pull requests and manual runs do not publish releases.
+1. Find the game folder that contains both `System` and `Textures`.
+   Back up any existing `.VQT` files you want to keep. Running UVQConv
+   again replaces files with matching names and overwrites `UVQConv.log`.
+2. Open Command Prompt in the folder where you extracted UVQConv.
+3. Run the command for your game, replacing the quoted path with your game folder.
 
-Use a modern Windows machine. Extract the **UVQConv-Windows** artifact and
-keep both executables beside the launcher. Work on a copy of the game tree
-or back up existing sidecars before converting.
+   **Unreal Gold**
+
+   ```bat
+   UVQCONV-WIN10.BAT "D:\Games\UnrealGold"
+   ```
+
+   **Unreal Tournament**
+
+   ```bat
+   UVQCONV-WIN10.BAT "D:\Games\Unreal Tournament"
+   ```
+
+4. Check the conversion summary and open `System\UVQConv.log` for details
+   about individual textures and packages.
+5. If you play on another PC, copy the generated `.VQT` files into the
+   matching game's `System` folder on that PC. If you converted the game
+   in place, the files are already there. Keep the original packages installed.
+
+UVQConv chooses the thread count automatically. To limit it to four workers,
+run `UVQCONV-WIN10.BAT -t4 "D:\Games\UnrealGold"`. The range is 1 to 64.
+
+## Troubleshooting
+
+**No packages found.** Check the `scanning` path printed at startup.
+UVQConv scans `.utx`, `.u`, `.unr` and `.umx` files. For packages outside
+the game folder, check the `Paths=` entries under `[Core.System]` in
+`System\Unreal.ini`. If that file is absent, UVQConv reads
+`System\UnrealTournament.ini`. Relative paths start from `System`.
+
+**Output files missing.** Check the `output` path printed at startup.
+If UVQConv cannot find a game folder containing both `System` and
+`Textures`, it writes the files to the current working directory.
+
+**Textures skipped.** Check the reason in `UVQConv.log`. UVQConv skips
+textures that are too small to save video memory, use an unsupported format
+or need the game to generate their pixels at runtime.
+
+**Package failed.** To inspect one package without converting it, run
+the following command with the path to the affected file.
 
 ```bat
-UVQCONV-WIN10.BAT -t4 "D:\Games\UnrealGold"
-UVQCONV-WIN10.BAT /DIAG "D:\Games\UT\System\Botpack.u"
+UVQCONV-WIN10.BAT /DIAG "D:\Games\Unreal Tournament\System\Botpack.u"
 ```
 
-The launcher selects x86 or x64. Omit `-t4` to use the automatic thread count.
-Pass the game root containing the System and Textures directories. The converter
-writes `.VQT` files and `UVQConv.log` in System for a recognised game installation.
-Inspect the log for skips and failures. Copy the generated sidecars to the
-matching game's System folder on the target PC. Keep the original packages.
+## Build from source
 
-An explicit game folder takes precedence over the launch directory. The
-converter also scans external package locations listed under `[Core.System]`
-in `System\Unreal.ini` or, if absent, `System\UnrealTournament.ini`. Relative
-`Paths=` entries resolve from System. Outside a game tree output goes to
-the working directory.
+Install Visual Studio 2022 with the desktop C++ tools for x86 and x64.
+From the repository root, run `BUILD-WIN10.BAT` to build both executables.
 
-The diagnostic command inspects one package without converting it. It returns
-a nonzero status for a missing file or a failed summary, table or name parse.
-Use `--help` for the command syntax. Worker counts must be between 1 and 64.
-
-## Build and test
-
-Use Python 3 and Visual Studio 2022 with desktop C++ tools for x86 and x64.
-From a normal command prompt at the repository root run
-
-```bat
-call ci\test.cmd
-```
-
-For a build alone, run `BUILD-WIN10.BAT`. Set VCVARSALL to the full path
-of vcvarsall.bat if VS discovery is unavailable. Outputs are UVQConv-x86.exe
-and UVQConv-x64.exe.
-
-[GitHub Actions](.github/workflows/ci.yml) builds both executables, tests the
-encoder, compares synthetic v61, v68 and v69 package results, and tests
-parallel processing and write failures. The Windows artifact contains both
-executables and the launcher. The tests need no game data or private repos.
-
-## Format references
-
-The implementation uses the Unreal package format and ATI 3D CIF VQ format.
-Source comments document references to ATI SDK 4.1, including its example
-textures. No vendor SDK or game content is distributed with the source.
-Use game files and generated textures in accordance with their licences.
+To build and run the tests, install Python 3 and run `ci\test.cmd` from
+the repository root. The tests use synthetic packages and require no game files.
