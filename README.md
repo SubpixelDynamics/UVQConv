@@ -61,9 +61,14 @@ the game folder, check the `Paths=` entries under `[Core.System]` in
 If UVQConv cannot find a game folder containing both `System` and
 `Textures`, it writes the files to the current working directory.
 
-**Textures skipped.** Check the reason in `UVQConv.log`. UVQConv skips
-textures that are too small to save video memory, use an unsupported format
-or need the game to generate their pixels at runtime.
+**Textures skipped.** Check the `Textures` summary in `UVQConv.log`.
+Each skipped texture falls into one of three groups.
+
+| Result | Meaning |
+| --- | --- |
+| Intentionally excluded | The texture is too small, saves no memory, has no stored pixels or needs the game to generate them. |
+| Unsupported | The texture exceeds 1,024 pixels on either axis, requires blended alpha or uses an unsupported format. |
+| Failed | UVQConv could not read the texture or its palette, allocate memory or write the file. Search the log for the texture name and check the reported reason. |
 
 **Package failed.** To inspect one package without converting it, run
 the following command with the path to the affected file.

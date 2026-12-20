@@ -1,4 +1,4 @@
-// UVQConv 2.9 converts Unreal and UT textures to ATI CIF VQ sidecars.
+// UVQConv 3.0 converts Unreal and UT textures to ATI CIF VQ sidecars.
 // Parse and queue packages serially, encode textures on worker threads,
 // then report results in scan order. Each texture has a private codebook.
 // The 1tqv format uses RGB565 words and one index per 2x2 block.
@@ -56,7 +56,9 @@ enum
         TEXF_RGB16 = 0x02,
         TEXF_DXT1  = 0x03,
         TEXF_RGB8  = 0x04,
-        TEXF_RGBA8 = 0x05
+        TEXF_RGBA8 = 0x05,
+        TEXF_BC3   = 0x07,
+        TEXF_MONO  = 0x13
 };
 
 /* Rproex4/vqlib.h VQT container */
@@ -625,6 +627,7 @@ struct FPackage
         int         NamesHeap;                /* 2.4: free Names[i] on exit  */
         FExportRec* Exports;
         FImportRec* Imports;
+        long        HeaderEnd;
         long        MinSerialOff;             /* first object with data      */
         int         NameFlagBytes;
         int         FNameNum;                 /* 2.2: validated FName layout    */
@@ -754,6 +757,7 @@ static int UVQ_ParseSummary( FPackage& Pk )
         }
         if( Ar.Err )
                 return 0;
+        Pk.HeaderEnd = (long) Ar.Pos();
         if( Pk.NameCount < 0 || Pk.ExportCount < 0 || Pk.ImportCount < 0 )
                 return 0;
         if( Pk.NameCount > 65536 || Pk.ExportCount > 65536 || Pk.ImportCount > 65536 )
@@ -792,11 +796,9 @@ static int UVQ_ParseSummary( FPackage& Pk )
    trialed before the file is rejected.  Diagnostic lines dump the raw
    bytes at the failure position so the next log shows the real layout. */
 
-/* Read one name-entry string under a candidate reader.  Returns a
-   malloc'd NUL-terminated copy (the caller frees them), or NULL when the
-   entry is unreadable or carries a control byte below 32 (the engine's
-   own name rule - UnName.h NAME_SIZE=64, no control characters). */
-static char* UVQ_ReadNameEntry( FBin& Ar, int Reader, long* LenOut )
+// Opaque entries preserve table indices for non-texture objects. Their
+// sentinel is rejected by UVQ_IsSaneName before constructing any path.
+static char* UVQ_ReadNameEntry( FBin& Ar, int Reader, long* LenOut, int AllowOpaque )
 {
         long Len = 0;
         const u8* S;
@@ -848,9 +850,17 @@ static char* UVQ_ReadNameEntry( FBin& Ar, int Reader, long* LenOut )
                                 return NULL;
                         StrLen = Len - 1;
                 }
+                // Legacy maps and objects-first packages can have binary
+                // identifiers unrelated to texture names. Keep their indices
+                // without exposing them as paths, property names or log text.
                 for( K = 0; K < StrLen; K++ )
-                        if( S[K] < 32 )
-                                return NULL;    /* engine name rule           */
+                {
+                        if( S[K] >= 32 ) continue;
+                        if( !AllowOpaque ) return NULL;
+                        S = (const u8*)"\x01";
+                        StrLen = 1;
+                        break;
+                }
                 char* Out = (char*) malloc( (size_t) StrLen + 1 );
                 if( !Out )
                         return NULL;
@@ -908,7 +918,9 @@ static int UVQ_ParseNames( FPackage& Pk )
                         {
                                 long Len    = 0;
                                 long Start  = (long) Ar.Pos();
-                                Tmp[i] = UVQ_ReadNameEntry( Ar, Reader, &Len );
+                                Tmp[i] = UVQ_ReadNameEntry( Ar, Reader, &Len,
+                                    Reader == Prefer && FlagSizes[F] == 4 &&
+                                    (Pk.OldVer || (Pk.MinSerialOff > 0 && Pk.MinSerialOff < Pk.NameOffset)) );
                                 if( !Tmp[i] || Ar.Err )
                                 {
                                         if( DetailLeft > 0 )
@@ -1006,8 +1018,10 @@ static int UVQ_ParseTables( FPackage& Pk )
            layout facts, and the winner is recorded on the package. */
         UVQ_SetStage( "import/export tables (layout search)" );
         for( FNameNumTrial = 0; FNameNumTrial <= 1; FNameNumTrial++ )
-        for( PlaceAfter = 1; PlaceAfter >= 0; PlaceAfter-- )
+        // Prefer the standard compact index for both placements before
+        // trying a different encoding. Short tables may fit either one.
         for( Variant = 1; Variant <= 2; Variant++ )
+        for( PlaceAfter = 1; PlaceAfter >= 0; PlaceAfter-- )
         {
                 g_NameNum = FNameNumTrial;
                 if( UVQ_ParseTablesTrial( Pk, Variant, PlaceAfter, ImportRegionEnd ) )
@@ -1084,6 +1098,9 @@ static int UVQ_ParseTablesTrial( FPackage& Pk, int Variant, int PlaceAfter,
                                 Exp[i].PackageIndex= Ar.I32();
                                 Exp[i].NameIndex   = UVQ_TrialName( Ar );
                                 Exp[i].ObjectFlags = Ar.U32();
+                                // 227 extended export metadata precedes the compact size.
+                                if( (u32)Pk.Ver == ((227u << 16) | 69u) && (Exp[i].ObjectFlags & 0x100) )
+                                        Ar.Skip( 4 );
                                 Exp[i].SerialSize  = UVQ_Index( Ar );
                                 if( Exp[i].SerialSize )
                                         Exp[i].SerialOffset = UVQ_Index( Ar );
@@ -1118,13 +1135,8 @@ static int UVQ_ParseTablesTrial( FPackage& Pk, int Variant, int PlaceAfter,
                         ExportTableEnd = (long) Ar.Pos();
                         if( OK && !Ar.Err )
                         {
-                                /* Object placement is a hard version fact.
-                                   v62+ (UT-era layout): objects begin after
-                                   the tables.  v61 (the shipped Unreal Gold
-                                   226 texture files): names, OBJECT DATA,
-                                   imports, exports - object data lives
-                                   strictly BELOW the end-of-file tables and
-                                   above the name table. */
+                                // All nonempty exports must share one layout.
+                                int ObjectsFirst = -1;
                                 for( i=0; i<Pk.ExportCount && OK; i++ )
                                 {
                                         if( Exp[i].SerialSize <= 0 )
@@ -1145,8 +1157,16 @@ static int UVQ_ParseTablesTrial( FPackage& Pk, int Variant, int PlaceAfter,
                                                 long TableFloor = ( Pk.ImportOffset > 0 )
                                                                 ? Pk.ImportOffset
                                                                 : ( ( Pk.ExportOffset > 0 ) ? Pk.ExportOffset : Pk.Size );
-                                                if( Exp[i].SerialOffset < (long) Pk.NameOffset
-                                                ||  Exp[i].SerialOffset + (long) Exp[i].SerialSize > TableFloor )
+                                                // Some v69 writers place all object data between the
+                                                // summary and names, followed by imports and exports.
+                                                long Start = Exp[i].SerialOffset;
+                                                long End = Start + Exp[i].SerialSize;
+                                                int BeforeNames = (Pk.Ver & 0xffff) == 69
+                                                    && Start >= Pk.HeaderEnd && End <= Pk.NameOffset
+                                                    && Pk.NameOffset < Pk.ImportOffset && Pk.ImportOffset < Pk.ExportOffset;
+                                                if( ObjectsFirst == -1 ) ObjectsFirst = BeforeNames;
+                                                if( BeforeNames != ObjectsFirst
+                                                || ( !BeforeNames && ( Start < Pk.NameOffset || End > TableFloor ) ) )
                                                 {
                                                         if( g_TrialVerbose )
                                                                 UVQ_ERRF( "UVQConv:   trial(v%d place%d namenum%d): placement - export %d data %ld..%ld violates the object-below-tables floor %ld\n",
@@ -1604,6 +1624,7 @@ struct FTexProps
         int bParametric;        /* BoolProperty                            */
         int bRealtime;          /* BoolProperty                            */
         int bMasked;
+        int bAlphaBlend;
         int bHasComp;
         int CompFormat;
 };
@@ -1622,6 +1643,7 @@ static void UVQ_InitProps( FTexProps& T )
         T.bParametric= 0;
         T.bRealtime  = 0;
         T.bMasked    = 0;
+        T.bAlphaBlend= 0;
         T.bHasComp   = 0;
         T.CompFormat = -1;
 }
@@ -1636,6 +1658,7 @@ static int UVQ_ReadBool( FBin& Ar, u8 Kind, const char* Name, FTexProps& Out )
         if( strcmp( Name, "bParametric" ) == 0 ) Out.bParametric = V;
         if( strcmp( Name, "bRealtime" ) == 0 )   Out.bRealtime = V;
         if( strcmp( Name, "bMasked" ) == 0 )     Out.bMasked = V;
+        if( strcmp( Name, "bAlphaBlend" ) == 0 ) Out.bAlphaBlend = V;
         if( strcmp( Name, "bHasComp" ) == 0 )    Out.bHasComp = V;
         return 1;
 }
@@ -2023,6 +2046,17 @@ static int UVQ_ParseTag226( FBin& Ar, FPackage& Pk, FTexProps& Out, int* Term )
                 case 0x25:
                 case 0x55:
                         return UVQ_ReadObjectRef( Ar, Kind, Name, Out );
+                case 0x85:
+                case 0x95:
+                case 0xa5:
+                {
+                        // Fixed-size indexed ObjectProperty (e.g. FootstepSound).
+                        // The array subscript uses a 1, 2 or 4 byte prefix encoding.
+                        u8 Index = Ar.U8();
+                        if( Index & 0x80 ) Ar.Skip( Index & 0x40 ? 3 : 1 );
+                        if( Ar.Err || strcmp( Name, "Palette" ) == 0 ) return 0;
+                        return UVQ_ReadObjectRef( Ar, Kind & 0x7f, Name, Out );
+                }
                 case 0x24:                    /* FloatProperty */
                         Ar.Skip( 4 );
                         return !Ar.Err;
@@ -2094,11 +2128,25 @@ static int UVQ_ParseProps226( FBin& Ar, FPackage& Pk, FTexProps& Out )
         return 1;
 }
 
-/* One TLazyArray-backed mip record: [i32 EndPos][AR Num][texels], the
-   tail fields sitting at the absolute EndPos.  Returns 1 and advances
-   *Pos past the record when the record validates against its own
-   EndPos fact. */
-static int UVQ_ParseMipRec226( FPackage& Pk, long* Pos, int BytesPerTexel,
+// Mono stores a mode and foreground palette index followed by runs
+// (high bit selects foreground) or a packed, least-significant-bit-first mask.
+static int UVQ_ValidMono( const u8* Data, int Bytes, int Pixels )
+{
+        if( Bytes < 2 ) return 0;
+        if( Data[0] == 1 ) return Bytes - 2 == (Pixels + 7) / 8;
+        if( Data[0] != 0 ) return 0;
+        for( int I=2; I<Bytes; ++I )
+        {
+                int Run = Data[I] & 127;
+                if( !Run || Run > Pixels ) return 0;
+                Pixels -= Run;
+        }
+        return Pixels == 0;
+}
+
+// A lazy mip stores an absolute end offset, a compact byte count, the
+// data and ten bytes of dimension metadata. Validate all three boundaries.
+static int UVQ_ParseMipRec226( FPackage& Pk, long* Pos, int Format,
                                long ObjEnd, FTexMip* Mips, int NumMips )
 {
         long P     = *Pos;
@@ -2152,12 +2200,25 @@ static int UVQ_ParseMipRec226( FPackage& Pk, long* Pos, int BytesPerTexel,
                                 continue;
                         if( UBits > 12 || VBits > 12 || USize != ( 1 << UBits ) || VSize != ( 1 << VBits ) )
                                 continue;
-                        /* Zero denotes the optional DXT1 companion only.
-                           Even a 1x1 level occupies one 8-byte block. */
-                        int Expected = BytesPerTexel ? USize * VSize * BytesPerTexel
-                                     : ((USize + 3) / 4) * ((VSize + 3) / 4) * 8;
-                        if( Val != Expected )
-                                continue;
+                        int Blocks = ((USize + 3) / 4) * ((VSize + 3) / 4);
+                        int Pixels = USize * VSize;
+                        int Expected;
+                        switch( Format )
+                        {
+                                case TEXF_P8:    Expected = Pixels; break;
+                                case TEXF_RGB16: Expected = Pixels * 2; break;
+                                case TEXF_RGBA7:
+                                case TEXF_RGBA8: Expected = Pixels * 4; break;
+                                case TEXF_DXT1:  Expected = Blocks * 8; break;
+                                case TEXF_BC3:   Expected = Blocks * 16; break;
+                                case TEXF_MONO:
+                                        if( !UVQ_ValidMono( Pk.Data + P + 4 + a, Val, Pixels ) )
+                                                continue;
+                                        Expected = Val;
+                                        break;
+                                default: return 0;
+                        }
+                        if( Val != Expected ) continue;
                         Mips[ NumMips ].Data  = Pk.Data + P + 4 + a;
                         Mips[ NumMips ].Num   = Val;
                         Mips[ NumMips ].USize = USize;
@@ -2175,20 +2236,20 @@ static int UVQ_ParseMipRec226( FPackage& Pk, long* Pos, int BytesPerTexel,
    feeds VQ. Require counted, matching DXT1 records through exact EOF
    of this export, as in FractalFX.utx. Never decode the DXT1 pixels. */
 static int UVQ_ParsePairedMips( FPackage& Pk, long Pos, long ObjEnd,
-                                int BytesPerTexel, FTexMip* Mips, int& NumMips )
+                                int Format, FTexMip* Mips, int& NumMips )
 {
         if( Pos >= ObjEnd ) return 0;
         int Count = Pk.Data[Pos++];
         if( Count < 1 || Count > 12 ) return 0;
         int I;
         for( I = 0; I < Count; I++ )
-                if( !UVQ_ParseMipRec226( Pk, &Pos, BytesPerTexel, ObjEnd, Mips, I ) )
+                if( !UVQ_ParseMipRec226( Pk, &Pos, Format, ObjEnd, Mips, I ) )
                         return 0;
         if( Pos >= ObjEnd || Pk.Data[Pos++] != Count ) return 0;
         for( I = 0; I < Count; I++ )
         {
                 FTexMip Comp;
-                if( !UVQ_ParseMipRec226( Pk, &Pos, 0, ObjEnd, &Comp, 0 )
+                if( !UVQ_ParseMipRec226( Pk, &Pos, TEXF_DXT1, ObjEnd, &Comp, 0 )
                 ||  Comp.USize != Mips[I].USize || Comp.VSize != Mips[I].VSize )
                         return 0;
         }
@@ -2203,22 +2264,18 @@ static int UVQ_ParsePairedMips( FPackage& Pk, long Pos, long ObjEnd,
 static int UVQ_ParseMips226At( FPackage& Pk, const FTexProps& Props, long StartPos,
                                long ObjEnd, FTexMip* Mips, int& NumMips, int& Why )
 {
-        int  BytesPerTexel;
         long Base[2];
-        int  B;
-        switch( Props.Format )
+        int B;
+        int Format = Props.Format;
+        if( Format != TEXF_P8 && Format != TEXF_RGB16 && Format != TEXF_RGBA7
+         && Format != TEXF_RGBA8 && Format != TEXF_DXT1 && Format != TEXF_BC3 && Format != TEXF_MONO )
         {
-                case TEXF_P8:    BytesPerTexel = 1; break;
-                case TEXF_RGB16: BytesPerTexel = 2; break;
-                case TEXF_RGBA7:
-                case TEXF_RGBA8: BytesPerTexel = 4; break;
-                default:
-                        Why = 1;   /* DXT1/RGB8 - named once by the caller */
-                        return 0;
+                Why = 1;
+                return 0;
         }
         if( Props.bHasComp )
                 return Props.CompFormat == TEXF_DXT1
-                    && UVQ_ParsePairedMips( Pk, StartPos, ObjEnd, BytesPerTexel, Mips, NumMips );
+                    && UVQ_ParsePairedMips( Pk, StartPos, ObjEnd, Format, Mips, NumMips );
         Base[0] = StartPos;
         Base[1] = StartPos + 1;                   /* 1-byte count candidate  */
         for( B = 0; B < 2; B++ )
@@ -2230,16 +2287,16 @@ static int UVQ_ParseMips226At( FPackage& Pk, const FTexProps& Props, long StartP
                 if( B == 1 )
                 {
                         u8 C = Pk.Data[ Base[0] ];
-                        if( C > 13 )              /* not a plausible count   */
+                        if( C < 1 || C > 12 )              /* not a plausible count   */
                                 continue;
                 }
                 while( Pos < ObjEnd && N < 12 )
                 {
-                        if( !UVQ_ParseMipRec226( Pk, &Pos, BytesPerTexel, ObjEnd, Mips, N ) )
+                        if( !UVQ_ParseMipRec226( Pk, &Pos, Format, ObjEnd, Mips, N ) )
                                 break;
                         N++;
                 }
-                if( N > 0 && Pos == ObjEnd )
+                if( N > 0 && Pos == ObjEnd && (B == 0 || Pk.Data[StartPos] == N) )
                 {
                         /* Mips are written largest-first; make sure
                            Mips[0] really is the base level. */
@@ -2258,6 +2315,19 @@ static int UVQ_ParseMips226At( FPackage& Pk, const FTexProps& Props, long StartP
                 }
         }
         return 0;
+}
+
+// An empty array and a single, fully framed zero-byte mip both contain
+// no pixels. Still require the lazy offset and dimensions to agree.
+static int UVQ_NoPixels( FBin Ar )
+{
+        if( Ar.End - Ar.P == 1 ) return Ar.U8() == 0;
+        if( Ar.End - Ar.P != 16 || Ar.U8() != 1 ) return 0;
+        i32 End = Ar.I32();
+        if( Ar.U8() != 0 || End != (long)Ar.Pos() ) return 0;
+        i32 W = Ar.I32(), H = Ar.I32();
+        int U = Ar.U8(), V = Ar.U8();
+        return !Ar.Err && U <= 12 && V <= 12 && W == (1 << U) && H == (1 << V);
 }
 
 /* The whole v68 UTexture body: property tags and the mip chain interleave
@@ -2291,8 +2361,7 @@ static int UVQ_ParseTexture226( FPackage& Pk, long ObjStart, long ObjEnd,
                         return 0;
                 if( Term )
                 {
-                        /* Empty native TArray, no companion or trailing bytes. */
-                        if( !Props.bHasComp && (long) Ar.Pos() == ObjEnd - 1 && *Ar.P == 0 )
+                        if( !Props.bHasComp && UVQ_NoPixels( Ar ) )
                         {
                                 NumMips = 0;
                                 return 1;
@@ -2441,8 +2510,8 @@ static int UVQ_ParseTexture( FPackage& Pk, int ExportIndex,
         {
                 return 1;
         }
-        if( Why == 1 || Props.bHasComp )
-                return 0;       /* Never reinterpret a rejected companion as native data. */
+        if( Why == 1 || Props.bHasComp || Props.Format == TEXF_MONO || Props.Format == TEXF_BC3 || Props.Format == TEXF_DXT1 )
+                return 0;       /* These formats require validated lazy records. */
         /* Property-tag variants, most likely first: enum+struct names
            (UE1 226 native), enum only, struct only, neither.  The file
            decides - a mode is accepted only when the whole object is
@@ -2594,6 +2663,7 @@ static int UVQ_ObjectPath( const FPackage& Pk, int ExportIndex, char* Out, size_
         while( Idx >= 0 && Depth < 8 )
         {
                 const FExportRec& E = Pk.Exports[Idx];
+                if( !UVQ_IsSaneName( Pk.Names[E.NameIndex], 256 ) ) return 0;
                 UVQ_SafeCopy( Chain[Depth], UVQ_MAX_NAME, Pk.Names[ E.NameIndex ] );
                 Depth++;
                 i32 PI = E.PackageIndex;
@@ -2611,6 +2681,7 @@ static int UVQ_ObjectPath( const FPackage& Pk, int ExportIndex, char* Out, size_
                         {
                                 if( Imp >= Pk.ImportCount ) return 0;
                                 const FImportRec& I = Pk.Imports[Imp];
+                                if( !UVQ_IsSaneName( Pk.Names[I.NameIdx], 256 ) ) return 0;
                                 UVQ_SafeCopy( Chain[Depth], UVQ_MAX_NAME, Pk.Names[ I.NameIdx ] );
                                 Depth++;
                                 if( I.PackageIndex == 0 )
@@ -2682,6 +2753,7 @@ static int UVQ_ResolvePalette( FPackage& Pk, i32 ObjectIndex, const char* Search
                         if( PI == 0 )
                         {
                                 PkgName = Pk.Names[ Pk.Imports[PIdx].NameIdx ];
+                                if( !UVQ_IsSaneName( PkgName, 256 ) ) return 0;
                                 break;
                         }
                 }
@@ -2784,15 +2856,87 @@ static void UVQ_BuildPalWords( const u8 Colors[256][4], int NumColors,
         }
 }
 
-/* One mip -> WORD texels, in the source format the driver's
-   CifConvertMipDisplay accepts (P8 / RGBA7 / RGB16 / RGBA8).        */
-static void UVQ_DecodeMipWords( const FTexMip& M, int Format,
-                                const u16 PalWords[256], int bMasked,
-                                u16* Dst )
+// Decode BC1 / BC3 in 4x4 blocks. BC3 always uses four colours.
+// Reject fractional alpha rather than silently flattening it to a colour key.
+static int UVQ_DecodeBlocks( const FTexMip& M, int BC3, int Masked, u16* Dst )
+{
+        const u8* Src = M.Data;
+        for( int Y=0; Y<M.VSize; Y+=4 )
+        for( int X=0; X<M.USize; X+=4 )
+        {
+                const u8* C = Src + (BC3 ? 8 : 0);
+                int A = C[0] | (C[1]<<8), B = C[2] | (C[3]<<8);
+                int Four = BC3 || A > B;
+                int RGB[4][3] = {};
+                for( int K=0; K<3; ++K )
+                {
+                        int Shift = K == 0 ? 11 : K == 1 ? 5 : 0;
+                        int Bits = K == 1 ? 6 : 5;
+                        int V0 = (A >> Shift) & ((1<<Bits)-1);
+                        int V1 = (B >> Shift) & ((1<<Bits)-1);
+                        int P = RGB[0][K] = (V0 << (8-Bits)) | (V0 >> (2*Bits-8));
+                        int Q = RGB[1][K] = (V1 << (8-Bits)) | (V1 >> (2*Bits-8));
+                        RGB[2][K] = Four ? (2*P+Q)/3 : (P+Q)/2;
+                        RGB[3][K] = Four ? (P+2*Q)/3 : 0;
+                }
+                int Alpha[8] = {255,255,255,255,255,255,255,255};
+                if( BC3 )
+                {
+                        Alpha[0] = Src[0];
+                        Alpha[1] = Src[1];
+                        int D = Src[0] > Src[1] ? 7 : 5;
+                        if( D == 5 ) Alpha[6] = 0;
+                        for( int J=1; J<D; ++J )
+                                Alpha[J+1] = ((D-J)*Src[0]+J*Src[1])/D;
+                }
+                for( int I=0; I<16; ++I )
+                {
+                        int U=X+(I&3), V=Y+(I>>2);
+                        if( U>=M.USize || V>=M.VSize ) continue;
+                        int Code = (C[4+(I>>2)] >> (2*(I&3))) & 3;
+                        int Opacity = !Four && Code == 3 ? 0 : 255;
+                        if( BC3 )
+                        {
+                                int Bit=I*3, Byte=2+(Bit>>3);
+                                int Index=((Src[Byte] | (Src[Byte+1]<<8)) >> (Bit&7)) & 7;
+                                Opacity=Alpha[Index];
+                                if( Opacity != 255 && !(Masked && !Opacity) ) return 0;
+                        }
+                        Dst[V*M.USize+U] = Masked && !Opacity ? 0 :
+                            UVQ_Pack565( RGB[Code][0], RGB[Code][1], RGB[Code][2], Masked );
+                }
+                Src = C + 8;
+        }
+        return 1;
+}
+
+static int UVQ_DecodeMipWords( const FTexMip& M, int Format,
+                               const u16 PalWords[256], int bMasked, u16* Dst )
 {
         int N = M.USize * M.VSize;
         const u8* Data = M.Data;
         int i;
+        if( Format == TEXF_DXT1 || Format == TEXF_BC3 )
+                return UVQ_DecodeBlocks( M, Format == TEXF_BC3, bMasked, Dst );
+        if( Format == TEXF_MONO )
+        {
+                int Pos = 0;
+                for( i=2; i<M.Num; ++i )
+                {
+                        if( Data[0] )
+                        {
+                                for( int Bit=0; Bit<8 && Pos<N; ++Bit )
+                                        Dst[Pos++] = PalWords[ Data[i] & (1<<Bit) ? Data[1] : 0 ];
+                        }
+                        else
+                        {
+                                int Count = Data[i] & 127;
+                                if( Count > N-Pos ) return 0;
+                                while( Count-- ) Dst[Pos++] = PalWords[ Data[i] & 128 ? Data[1] : 0 ];
+                        }
+                }
+                return Pos == N;
+        }
         if( Format == TEXF_P8 )
         {
                 for( i=0; i<N; i++ )
@@ -2832,6 +2976,7 @@ static void UVQ_DecodeMipWords( const FTexMip& M, int Format,
                         Dst[i] = UVQ_Pack565( R, G, B, bMasked );
                 }
         }
+        return 1;
 }
 
 /* Point-sample level halving, the driver's CifSynthMipDisplay /
@@ -3330,13 +3475,11 @@ enum
         UVQ_R_NOMIPS,               /* no mipmaps stored                    */
         UVQ_R_SMALL,                /* VQ would not save VRAM at this size  */
         UVQ_R_PALETTE,              /* P8 palette missing or unresolved     */
-        UVQ_R_FORMAT,               /* 2.3: DXT1 / RGB8 - real UE1 formats
-                                       (UnTex.h ETextureFormat) but not
-                                       convertible to VQ; the driver keeps
-                                       serving the live engine bits        */
+        UVQ_R_FORMAT,
         UVQ_R_OOM,                  /* out of memory                        */
         UVQ_R_WRITE,
         UVQ_R_LARGE,
+        UVQ_R_ALPHA,
         UVQ_R_COMPANION,
         UVQ_NUM_REASONS
 };
@@ -3347,11 +3490,12 @@ static const char* UVQ_ReasonText( int R )
         switch( R )
         {
                 case UVQ_R_CONVERTED: return "converted";
+                case UVQ_R_ALPHA:     return "blended alpha cannot be represented by a VQT colour key";
                 case UVQ_R_PARSE:     return "object parse failed";
                 case UVQ_R_COMPANION: return "unsupported or invalid native/compressed mip pair";
                 case UVQ_R_ENGINE:    return "engine-generated (bParametric/bRealtime), driver keeps the live engine bits";
-                case UVQ_R_NOMIPS:    return "no mipmaps stored";
-                case UVQ_R_SMALL:     return "too small for VQ to save VRAM, driver RGB1555 path stays (negligible cost)";
+                case UVQ_R_NOMIPS:    return "no pixel data stored";
+                case UVQ_R_SMALL:     return "below 8 pixels on one axis or no VQ mip-chain savings";
                 case UVQ_R_PALETTE:   return "P8 palette missing or unresolvable, driver RGB1555 path stays";
                 case UVQ_R_FORMAT:    return "unsupported native texture format, driver RGB1555 path stays";
                 case UVQ_R_OOM:       return "out of memory";
@@ -3381,6 +3525,15 @@ struct FScanStats
         }
 };
 
+static void UVQ_ReportCoverage( FILE* Stream, const FScanStats& Stats )
+{
+        int Excluded = Stats.Reasons[UVQ_R_SMALL] + Stats.Reasons[UVQ_R_ENGINE] + Stats.Reasons[UVQ_R_NOMIPS];
+        int Unsupported = Stats.Reasons[UVQ_R_FORMAT] + Stats.Reasons[UVQ_R_LARGE] + Stats.Reasons[UVQ_R_ALPHA];
+        fprintf( Stream, "Textures: %d converted, %d intentionally excluded, %d unsupported, %d failed\n",
+                 Stats.Converted, Excluded, Unsupported, Stats.Skipped - Excluded - Unsupported );
+        fprintf( Stream, "Packages: %d read, %d failed\n", Stats.PackagesOK, Stats.PackagesFailed );
+}
+
 static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* SearchDir,
                                FSink* S, int* Reason )
 {
@@ -3406,7 +3559,7 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
         int       bOom = 0;
         int       bExact = 0;
         int       Result = 0;
-        char      TexPath[UVQ_MAX_PATH];
+        char      TexPath[UVQ_MAX_PATH] = {};
         char      FileName[UVQ_MAX_PATH];
 
         memset( Levels, 0, sizeof(Levels) );
@@ -3417,16 +3570,14 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
         /* The "<Package>.<Group...>.<Texture>" key - also the log name. */
         if( !UVQ_ObjectPath( Pk, ExportIndex, TexPath, sizeof(TexPath) ) )
         {
+                UVQ_Fmt( TexPath, sizeof(TexPath), "%s export %d", Pk.BaseName, ExportIndex );
                 UVQ_SinkErr( S, "UVQConv:   texture export %d: object path failed\n", ExportIndex );
                 *Reason = UVQ_R_PARSE;
                 goto Done;
         }
 
         {
-                /* 2.3: Why distinguishes "object parse failed in every
-                   property variant" (a layout problem) from "the format is
-                   DXT1/RGB8 and VQ does not apply" (a named, expected
-                   outcome).  2.2x reported both as one opaque reason. */
+                // Preserve the distinction between unsupported formats and invalid data.
                 int ParseWhy = 0;
                 if( !UVQ_ParseTexture( Pk, ExportIndex, Props, EngineMips, NumEngineMips, ParseWhy ) )
                 {
@@ -3483,12 +3634,18 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
 
         bMasked = ( ( Props.PolyFlags & UVQ_PF_Masked ) || Props.bMasked ) ? 1 : 0;
 
-        /* P8 needs its palette (possibly from another package).          */
-        if( Props.Format == TEXF_P8 )
+        // Blended alpha cannot be encoded by VQT.
+        if( (Props.Format == TEXF_BC3 || Props.Format == TEXF_DXT1) && Props.bAlphaBlend )
+        {
+                *Reason = UVQ_R_ALPHA;
+                goto Done;
+        }
+        // P8 and monochrome data both reference a palette.
+        if( Props.Format == TEXF_P8 || Props.Format == TEXF_MONO )
         {
                 if( !Props.PaletteObj )
                 {
-                        UVQ_SinkErr( S, "UVQConv:   texture '%s': P8 without palette\n", TexPath );
+                        UVQ_SinkErr( S, "UVQConv:   texture '%s': indexed texture without palette\n", TexPath );
                         *Reason = UVQ_R_PALETTE;
                         goto Done;
                 }
@@ -3522,14 +3679,13 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
                         bOom = 1;
                         break;
                 }
-                if( L == 0 )
+                if( L < NumEngineMips && EngineMips[L].USize == W && EngineMips[L].VSize == H )
                 {
-                        UVQ_DecodeMipWords( EngineMips[0], Props.Format, PalWords, bMasked, Levels[0].Words );
-                }
-                else if( L < NumEngineMips
-                     &&  EngineMips[L].USize == W && EngineMips[L].VSize == H )
-                {
-                        UVQ_DecodeMipWords( EngineMips[L], Props.Format, PalWords, bMasked, Levels[L].Words );
+                        if( !UVQ_DecodeMipWords( EngineMips[L], Props.Format, PalWords, bMasked, Levels[L].Words ) )
+                        {
+                                *Reason = Props.Format == TEXF_BC3 ? UVQ_R_ALPHA : UVQ_R_PARSE;
+                                goto Done;
+                        }
                 }
                 else
                 {
@@ -3986,7 +4142,7 @@ static void UVQ_ConvertAll( int Threads, int ShowProgress )
         }
         while( DoneSeen < g_NumTasks );
         if( ShowProgress )
-                printf( "\rUVQConv: converted %d / %d texture(s) on %d thread(s)\n",
+                printf( "\rUVQConv: processed %d / %d texture(s) on %d thread(s)\n",
                         g_NumTasks, g_NumTasks, Started );
 #ifdef _WIN32
         WaitForMultipleObjects( (DWORD) Started, Handles, TRUE, INFINITE );
@@ -4404,7 +4560,17 @@ int main( int argc, char** argv )
 
         if( argc > 1 && ( UVQ_PathSame( argv[1], "/diag" ) || UVQ_PathSame( argv[1], "-diag" ) ) )
         {
-                if( argc == 3 ) return UVQ_DiagFile( argv[2] );
+                if( argc == 3 )
+                {
+#ifdef _WIN32
+                        InitializeCriticalSection( &g_LogLock );
+#endif
+                        int Status = UVQ_DiagFile( argv[2] );
+#ifdef _WIN32
+                        DeleteCriticalSection( &g_LogLock );
+#endif
+                        return Status;
+                }
                 fprintf( stderr, "usage: UVQConv /DIAG <package file>\n" );
                 return 1;
         }
@@ -4425,7 +4591,7 @@ int main( int argc, char** argv )
                 }
                 if( argv[Arg][0] == '-' )
                 {
-                        printf( "UVQConv 2.9 - Unreal 1 / UT432 texture -> ATI Rage Pro VQ converter\n" );
+                        printf( "UVQConv 3.0 - Unreal 1 / UT432 texture -> ATI Rage Pro VQ converter\n" );
                         printf( "usage: UVQConv [-tN] [RootDir] | UVQConv /DIAG <package file>\n" );
                         printf( "  -tN    use 1 to 64 workers (default: one per logical CPU, up to 64)\n" );
                         printf( "  /DIAG  inspect one package without converting it\n" );
@@ -4557,7 +4723,7 @@ int main( int argc, char** argv )
                 Threads = UVQ_DefaultThreads();
         if( Threads > 64 )
                 Threads = 64;
-        printf( "UVQConv 2.9 - Unreal 1 / UT432 textures -> ATI Rage Pro CIF VQ (.VQT)  [multithreaded]\n" );
+        printf( "UVQConv 3.0 - Unreal 1 / UT432 textures -> ATI Rage Pro CIF VQ (.VQT)  [multithreaded]\n" );
         printf( "  scanning  : %s%s\n", Root, AutoRoot ? " (auto-detected game folder)" : "" );
         printf( "  output    : %s\n", g_OutputDir );
         printf( "  game root : %s\n", g_GameRoot[0] ? g_GameRoot : "(none detected)" );
@@ -4565,7 +4731,7 @@ int main( int argc, char** argv )
         printf( "  log       : %s\n", LogPath );
         if( Log )
         {
-                fprintf( Log, "UVQConv 2.9 log (threads: %d)\n", Threads );
+                fprintf( Log, "UVQConv 3.0 log (threads: %d)\n", Threads );
                 fprintf( Log, "scanning  : %s%s\n", Root, AutoRoot ? " (auto-detected game folder)" : "" );
                 fprintf( Log, "output    : %s\n", g_OutputDir );
                 fprintf( Log, "game root : %s\n", g_GameRoot[0] ? g_GameRoot : "(none detected)" );
@@ -4589,6 +4755,8 @@ int main( int argc, char** argv )
                                  (int)( time( NULL ) - T0 ), Threads );
         }
 
+        UVQ_ReportCoverage( stdout, Stats );
+        if( Log ) UVQ_ReportCoverage( Log, Stats );
         printf( "UVQConv done: %d texture(s) converted, %d skipped, "
                 "%d package(s) failed\n",
                 Stats.Converted, Stats.Skipped, Stats.PackagesFailed );
