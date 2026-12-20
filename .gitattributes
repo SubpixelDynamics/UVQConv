@@ -1,0 +1,13 @@
+* text=auto
+*.cpp -text
+*.h -text
+*.rsp -text
+*.int -text
+*.dsw -text
+*.dsp -text
+*.BAT text eol=crlf
+*.cmd text eol=crlf
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.VQT binary
