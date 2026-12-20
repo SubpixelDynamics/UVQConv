@@ -1,267 +1,8 @@
-/*===============================================================================
-        UVQConv.cpp 2.9 - Unreal 1 (226) / UT432 texture -> ATI 3D Rage Pro VQ converter.
-
-        2.6 - THE 565 CODEBOOK FORMAT (Mandrill.vqt proven) on the 2.5 real-v68 layer:
-        2.4 could trial its way to the v68 NAME table, but its object
-        parsing still assumed the UT-era new-style tags, and its reader 1
-        encoded the name length EXCLUDING the NUL - a synthetic-package
-        artifact.  Real 226 files: name length INCLUDES the NUL (UnrealI.u
-        offset 112: 05 4E 6F 6E 65 00 = len 5, "None\0"), properties are
-        the OLD-STYLE [AR name][BYTE kind] tags with OBJECT kind 0x15 and
-        the terminator matched by NAME (226 name tables carry ~80
-        "None" duplicates), mips are [i32 EndPos][AR Num][data][USize]
-        [VSize][UBits][VBits] with EndPos = the absolute file position
-        past the texels, and the palette count is compact OR INT (exact
-        object end decides).  Validated: UnrealI.u 116/117 textures +
-        UMenu.u 48/143 (the skips are the VRAM-saving too-small rule -
-        correct behavior), 164 .VQT files, zero parse failures.
-
-        2.2x - THE WINDOWS 10 MULTITHREADED BUILD OF 2.2 (same .VQT output):
-        2.2 converts one texture at a time, which is correct on the single-
-        CPU Win98 target but leaves a modern machine idle: the 4-hour Win98
-        run is k-means codebook training, pure CPU.  2.2x splits the run
-        into three phases that keep the OUTPUT IDENTICAL to 2.2:
-          Phase 1 (serial): the scan and package parse walk exactly 2.2's
-            order; every Engine.Texture export becomes a task in ONE ordered
-            queue; package header lines are captured, not printed yet.
-          Phase 2 (N workers): each worker claims the next task with one
-            atomic fetch-add and converts it.  A texture's output depends
-            ONLY on its own package bytes and export index - every
-            intermediate is a local, the block sort is a total order over
-            DISTINCT blocks (count, then texel words), and all math is
-            32-bit integer - so the .VQT bytes are bit-identical to the
-            serial build no matter which worker runs what, when.
-          Phase 3 (serial drain): replays every captured line in Phase-1
-            order, so UVQConv.log is line-for-line the serial log, and
-            releases store records exactly where 2.2 released them.
-        Correctness fixes that threading forced (both latent in 2.2):
-          - the winning compact-index variant is now STORED on the package
-            (was a global that the next package's trial could overwrite
-            before a store-cached package's object data was parsed);
-          - the package store has one recursive lock; a cross-package
-            palette source is pinned (RefCount++) under that lock BEFORE
-            its data can be read, and Release() refuses RefCount > 0.
-        Threads: Win32 CreateThread on Windows (kernel32 only, no runtime
-        DLL dependency), pthreads on the POSIX test build.  -tN overrides,
-        default = one thread per logical CPU, max 64.
-
-        Converts every native Unreal texture found in the scanned packages
-        into an ATI VQ compressed texture file (.VQT) written to the
-        game's System folder (auto-detected; falls back to the current
-        directory), ready for CIFDrv 2.3.1's VQ texture cache.
-
-        2.2 FIX NOTES - why Unreal's own System packages (UPak.u,
-        UnrealI.u, UnrealShare.u, UWindow/UMenu content) and the RTNP maps
-        still said "not a parseable Unreal package" under 2.1:
-          Those files are PACKAGE VERSION 62+ (the 226/UT era).  The 2.1
-          table parser only knew the v61-era layout facts.  Three things
-          can differ in v62+ files, and guessing is forbidden - so 2.2
-          TRIES each combination and lets the FILE decide, the same
-          method that fixed the v61 round:
-            1. compact-index packing (variant A/B - existed in 2.1);
-            2. FName layout: one compact index (v61 proven) OR a compact
-               index followed by a 4-byte INT number;
-            3. object data AFTER the tables (UT-era writer) or BEFORE the
-               tables (the Unreal 1 writer of the v61 texture files).
-          A combination is accepted only when the import table fills its
-          region exactly, the export table parses with sane indices, and
-          every object lands on the correct side of the tables.  The run
-          log prints the winning layout per package.
-          Also new in 2.2:
-            - parse-failure diagnostics: the run log names the STAGE that
-              rejected a package (summary / name table / import table /
-              export table / object placement) instead of a bare "not
-              parseable".
-            - Unreal.ini [Core.System] Paths scan: after the full-tree
-              scan, the converter walks EXACTLY the patterns the engine
-              itself loads (read from <game root>\System\Unreal.ini), so
-              packages living outside the standard folders - menu fonts,
-              UPak content - are found wherever the install put them.
-          The v61 texture path, naming and .VQT container are unchanged
-          (byte-identical to 2.1, which converted all 244 stored textures
-          of the shipped Unreal Gold 226 texture packages).
-
-        2.1 FIX NOTES (history) - why the previous build converted 0 files from the
-        shipped Unreal Gold 226 texture packages (Male3Skins.utx /
-        MenuGr.utx / Mine.utx):
-          The copy of UVQConv.cpp inside the previous package was an older
-          build whose name-table loader only accepted the v68-era package
-          layout (name table adjacent to the next table).  The shipped
-          Unreal Gold 226 texture files are PACKAGE VERSION 61 with the
-          old layout - header, names, OBJECT DATA, imports, exports - so
-          every package failed validation and the run ended at
-          "0 texture(s) converted, N package(s) skipped/failed".
-          2.1 changes:
-            - name table accepts the v61 layout (the region may end at
-              the first object's SerialOffset).  Proven against the three
-              files above: all 244 stored textures parse and convert,
-              byte-exact, zero diagnostics.
-            - game-root auto-detection (folder holding Textures\ and
-              System\, found by walking up from the current directory and
-              from the exe's own folder): running UVQConv with no argument
-              from the game's System folder converts the whole game.
-            - output + a real UVQConv.log (the previous build wrote none)
-              go to the System folder, where CIFDrv.dll looks.
-            - cross-package palettes resolve in the package's folder, the
-              game root, Textures\ and System\; unreferenced packages are
-              released after conversion (full-tree scans stay small in
-              RAM: music .umx and maps .unr carry no textures).
-            - VC6-safe control flow (no goto across initializers),
-              always-terminating path formatting, process-once store.
-
-        Every format decision below is taken from code that runs on the
-        target hardware, not from guesses.  Sources:
-
-        ATI 3D CIF SDK v4.1 (ragesdk):
-          include/ATI3DCIF.H
-            - C3D_ETF_VQ          = 20   (the one VQ texel format)
-            - C3D_ECI_TMAP_VQ     = 4    ("256 entry codebook" palette kind)
-            - C3D_CODEBOOKENTRY   { ul, ur, ll, lr : C3D_UINT16 }
-              one codebook entry = the FOUR TEXELS of a 2x2 texel block,
-              each texel a 16-bit word packed in the DISPLAY format
-              (this target: RGB1555 - the driver's GFX1 test proved
-              RGB1555-packed words sample pixel-exact on the 5:5:5 desktop).
-          docs + SDK-C02700 manual ch. 4 "Vector Quantization (VQ) Compression"
-            - codebook created with ATI3DCIF_TexturePaletteCreate(
-              C3D_ECI_TMAP_VQ, cb[256], &hTXPal)  (Example 1)
-            - TMap.eTexFormat = C3D_ETF_VQ; apvLevels[0] = index map;
-              u32MaxMapX/YSizeLg2 = LOG2 OF THE TEXEL dims (Example 2:
-              "64x64 VQ Texture" -> 6, 6); clrTexChromaKey = black;
-              one codebook shared by ALL mipmap levels.
-          samples/Rproex4/vqlib.{h,cpp}  (proven on target hardware)
-            - VQT file container: "1tqv" (2.6, 565-native codebook) + texel
-              dims + mip mask + bit size; "0tqv" = the 2.2-2.5 1555-packed
-              containers, converted to 565 by CIFDrv 2.3.12 at load
-              + chroma0 flag, then the 2048-byte codebook, then one index
-              map per mip:  index bytes = (texelW/2) * (texelH/2)
-              ("the index length is going to be 1/2 the width and 1/2 the
-              height"; bfBits = 8 "because the index array is a BYTE").
-              One byte = the codebook index of ONE 2x2 texel block,
-              row-major, rows of texelW/2 bytes.
-            - mip loop: texel dims halve every level; the smallest mip a
-              real file carries is texel 4x4, and the TMAP the sample
-              registers references the chain down to the INDEX-4x4 map
-              (texel 8x8) with the tail slots pointing at that smallest
-              referenced map.  This converter therefore emits the chain
-              down to TEXEL 8x8 only (index maps 4x4 and up).
-          samples/Knight/common/vqt.cpp + Ati3dCIFx.cpp (proven on HW)
-            - VQT codebook is 256 * VqtCodebookEntry (4 x WORD = 2048 bytes)
-            - "CIF needs to know the size in post-palette texels": the TMAP
-              size fields are texel dimensions, twice the index map's.
-          bmpetc/Mandrill.vqt byte audit (a real SDK file):
-            20-byte header + 2048-byte codebook + 4096 index bytes =
-            6164 bytes for a 128x128 texel single-map texture: 64x64 index
-            bytes, exactly (W/2)*(H/2).
-          CIFPROBE (machine-proven on THIS target card, upload/cifprobe.log):
-            - TexturePaletteCreate(kind=4 VQ) accepted; a 256x256 VQ
-              texture registered with u32Size=88, format=20, Lg2 8/8 and
-              a 128x128-byte index map + 2 KB codebook ("16 KB index map +
-              2 KB codebook, ~2.3 bpp"); 120 VQ textures accepted.
-
-        Unreal Engine 1 v226 headers (work/u226):
-          Core/Inc/UnObjVer.h
-            - PACKAGE_FILE_TAG    = 0x9E2A83C1
-            - PACKAGE_FILE_VERSION= 68   (what Unreal Gold 226 writes)
-            - PACKAGE_MIN_VERSION = 60
-
-        PACKAGE VERSION 61 - what the shipped Unreal Gold 226 texture
-        files ACTUALLY are (Male3Skins.utx / MenuGr.utx / Mine.utx are all
-        FileVersion 61; the 226 engine loads v60+, UnObjVer.h).  Every
-        v61 rule below was proven by machine-auditing those three files
-        (all 244 stored textures + 37 palettes parse and validate
-        end-to-end; rendered bitmaps match the game):
-          - Summary (v<68 branch of FPackageFileSummary<<, UnLinker.h):
-            Tag, FileVersion(INT), PackageFlags, NameCount, NameOffset,
-            ExportCount, ExportOffset, ImportCount, ImportOffset,
-            HeritageCount, HeritageOffset (the FGuid sits at
-            HeritageOffset, inline right after the field).
-          - FILE LAYOUT: header, name table, OBJECT DATA, import table,
-            export table - the tables are at the END of the file, so the
-            name table is NOT adjacent to the imports (the name region
-            ends exactly where the first object's SerialOffset begins;
-            audited equal in all three files).
-          - Name table: NUL-terminated name + DWORD flags per entry
-            (flag stride proven: 4-byte flags consume exactly NameCount
-            sane names and land on the first object in all 3 files).
-            "None" sits at ANY name index (Male3Skins 0, Mine 2, MenuGr 3)
-            - the property terminator is the "None" STRING.
-          - Imports/exports: same field layout as v68 (UnLinker.h
-            FObjectExport<</FObjectImport<<: compact ClassIndex,
-            compact SuperIndex, INT PackageIndex, compact FName,
-            DWORD ObjectFlags, compact SerialSize, compact SerialOffset).
-          - Old-style tagged properties (v<64, UnObjBas.cpp is not public
-            so the enum was machine-derived from the 244 textures): tag =
-            compact Name + BYTE Type + value, terminator = name "None":
-              0x01 BYTE   1 byte   (UBits, VBits)
-              0x05 OBJECT compact index (Palette, DetailTexture)
-              0x22 INT    4 bytes  (USize, VSize, UClamp, VClamp, InternalTime)
-              0x2a STRUCT compact StructName + native value
-                          ("Color" = R,G,B,A bytes; MipZero, MaxColor)
-              0xa2 5 bytes opaque (InternalTime tail; exactly one per
-                          texture in all 244 - skipped, not needed)
-              0xd3 BOOL   zero length   (bMasked, bParametric, bRealtime)
-            Note "bMasked" exists in v61-era UTexture (it is gone from the
-            v224 UnTex.h class, but Mine.utx textures carry it) - the
-            masked flag comes from bMasked here, PolyFlags&PF_Masked in
-            v68 files; both are captured.
-          - UPalette::Serialize (v61): tagged props ("None" only) then
-            TArray<FColor>: COMPACT count (256) + 256 x R,G,B,A bytes
-            (1027-byte palette objects: 1 + 2 + 1024 - audited).
-          - UBitmap::Serialize (v61): tagged props then the Mips array;
-            there is NO serialized Format field (all v61 bitmaps are P8
-            via their Palette property; Format keeps its UnTex.h default
-            TEXF_P8 = 0).
-          - FMipmap<< (v61): UBitmap::Mips = TArray<FMipmap> = COMPACT
-            count, then per mip: TLazyArray<BYTE> in the v<=61 form
-            (UnTemplate.h: AR_INDEX(SkipCount) = element count = bytes,
-            data follows, NO EndPos - that is the v>61 form), then
-            USize(INT), VSize(INT), UBits(BYTE), VBits(BYTE).  The chain
-            ends exactly at SerialSize in all 244 audited textures.
-          Core/Inc/UnArc.h
-            - INT/DWORD/FLOAT serialize as 4 little-endian bytes; BYTE as 1
-            - AR_INDEX(x) = FCompactIndex, the 7-bit variable-length index
-              (first byte: 6 value bits, 0x40 = more bytes follow,
-              0x80 = the value is negative; continuation bytes: 7 value
-              bits, 0x80 = more).  The parser validates every table it
-              produces against the file's own table regions and falls back
-              to an alternate packing only if the primary one fails.
-          Core/Inc/UnLinker.h (UT432 header, same family v226 writes)
-            - FPackageFileSummary: Tag, FileVersion, PackageFlags,
-              NameCount/NameOffset, ExportCount/ExportOffset,
-              ImportCount/ImportOffset; v>=68 adds FGuid + Generations,
-              v<68 has HeritageCount/HeritageOffset instead.
-            - FObjectExport<<: AR_INDEX(ClassIndex), AR_INDEX(SuperIndex),
-              INT PackageIndex, FName ObjectName, DWORD ObjectFlags,
-              AR_INDEX(SerialSize), AR_INDEX(SerialOffset) if size != 0.
-            - FObjectImport<<: FName ClassPackage, FName ClassName,
-              INT PackageIndex, FName ObjectName.
-            - object index convention: >0 = exports[i-1], <0 = imports[-i-1].
-          Core/Inc/UnTemplate.h
-            - TLazyArray<< (v>61) writes [INT EndPos][TArray]: the EndPos
-              field holds the absolute file position just past the data -
-              a per-mipmap self-check we validate.
-          Engine/Inc/UnTex.h
-            - FColor = BYTE R,G,B,A  (Intel byte order)
-            - UPalette = TArray<FColor> Colors
-            - ETextureFormat: TEXF_P8=0, TEXF_RGBA7=1, TEXF_RGB16=2,
-              TEXF_DXT1=3, TEXF_RGB8=4, TEXF_RGBA8=5
-            - FMipmap<<: DataArray (TLazyArray<BYTE>) then USize, VSize,
-              UBits, VBits;  UTexture::Serialize = tagged properties then
-              the Mips array (TArray<FMipmap>).
-            - FTextureInfo.Texture = UTexture* -> the driver can derive the
-              "Package.Texture" key from the object's name + outer chain.
-          Engine/Inc/UnObj.h
-            - PF_Masked = 0x00000002  (the UE1 "index 0 = transparent"
-              texture flag; the CIFDrv masked path already maps this onto
-              the RGB1555 texel alpha bit with C3D_ETEXOP_ALPHA_MASK)
-
-        Output: one "<Package>.<Group...>.<Texture>.VQT" file per texture,
-        written into the game's System folder when a game root is detected
-        (else the current directory), in the Rproex4 VQT container, with
-        RGB1555 (display-format) codebook texel words.  CIFDrv 2.3.1+
-        loads these by name at cache-miss time.  A full UVQConv.log lands
-        next to the files.
-===============================================================================*/
+// UVQConv 2.9 converts Unreal and UT textures to ATI CIF VQ sidecars.
+// Parse and queue packages serially, encode textures on worker threads,
+// then report results in scan order. Each texture has a private codebook.
+// The 1tqv format uses RGB565 words and one index per 2x2 block.
+// See UT-COVERAGE.md for package versions, supported formats and limits.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,18 +20,12 @@
 #include <unistd.h>
 #include <fnmatch.h>
 #include <pthread.h>
-#include <time.h>
 #define UVQ_SLASH "/"
 #endif
 
 #include <time.h>
 
-/* 2.2x: thread-local storage.  g_IndexVariant is read while parsing
-   object data (UVQ_Index), which now runs on worker threads - each
-   worker carries the variant of the package it is parsing. */
-/* C++11 thread_local: supported by MinGW-w64/clang-cl/MSVC 2015+ and by
-   the POSIX test build.  (MSVC6 has no TLS keyword - 2.2x does not target
-   VC6; the Win98 converter stays UVQConv 2.2.) */
+// Each worker parses indices using its own package variant.
 #define UVQ_TLS thread_local
 
 typedef unsigned char  u8;
@@ -300,21 +35,10 @@ typedef signed   short i16;
 typedef unsigned int   u32;
 typedef signed   int   i32;
 
-/* VC6-era compatibility (this tool builds with the same VC6 that builds
-   CIFDrv; MSVC6 has __int64 and _snprintf but no C99 long long).      */
-#if defined(_MSC_VER) && _MSC_VER < 1300
-typedef __int64        i64;
-#else
 typedef long long      i64;
-#endif
-#if defined(_MSC_VER) && _MSC_VER < 1900
-#define UVQ_VSNPRINTF _vsnprintf
-#else
-#define UVQ_VSNPRINTF vsnprintf
-#endif
 
 /*---------------------------------------------------------------------------------------
-        Constants - all from the sources quoted in the header comment.
+        Unreal package and ATI CIF format constants.
 ---------------------------------------------------------------------------------------*/
 
 #define UVQ_FILE_TAG        0x9E2A83C1u   /* UnObjVer.h PACKAGE_FILE_TAG   */
@@ -374,8 +98,7 @@ static int UVQ_FileExists( const char* Path )
 }
 
 /*---------------------------------------------------------------------------------------
-        Formatting + paths.  UVQ_Fmt always NUL-terminates (the VC6-era
-        _vsnprintf does not).  The game-root detection lets a bare run
+        Formatting and paths. Game-root detection lets a bare run
         from the game's System folder convert the whole game tree.
 ---------------------------------------------------------------------------------------*/
 
@@ -386,7 +109,7 @@ static int UVQ_Fmt( char* Dst, size_t Size, const char* Fmt, ... )
         if( Size == 0 )
                 return -1;
         va_start( Va, Fmt );
-        N = UVQ_VSNPRINTF( Dst, Size - 1, Fmt, Va );
+        N = vsnprintf( Dst, Size, Fmt, Va );
         va_end( Va );
         if( N < 0 || (size_t) N >= Size )
         {
@@ -831,7 +554,7 @@ static void UVQ_ERRF( const char* Fmt, ... )
         va_list Va;
         int     N;
         va_start( Va, Fmt );
-        N = UVQ_VSNPRINTF( Tmp, sizeof(Tmp) - 1, Fmt, Va );
+        N = vsnprintf( Tmp, sizeof(Tmp) - 1, Fmt, Va );
         va_end( Va );
         if( N < 0 )
                 N = 0;
@@ -1473,39 +1196,20 @@ static int UVQ_LoadPackage( FPackage& Pk, const char* Path, const char* BaseName
    when none of {4,1,0} do, the file's real layout is outside that space
    and the /DIAG dump is the evidence needed to name the missing rule.
    Output goes to stdout - redirect it:  UVQConv /DIAG Engine.u > diag.txt */
-static void UVQ_DiagFile( const char* Path )
+static int UVQ_DiagFile( const char* Path )
 {
         FPackage Pk;
-        char     Base[UVQ_MAX_NAME];
-        const char* Slash;
-        const char* Dot;
-        int      Len;
         int      F;
         static const int FlagSizes[3] = { 4, 1, 0 };
 
         memset( &Pk, 0, sizeof(Pk) );
         printf( "UVQConv /DIAG: %s\n", Path );
-        Slash = strrchr( Path, '/' );
-        {
-                const char* Bs = strrchr( Path, '\\' );
-                if( Bs && ( !Slash || Bs > Slash ) )
-                        Slash = Bs;
-        }
-        if( !Slash )
-                Slash = Path - 1;
-        Dot = strrchr( Slash + 1, '.' );
-        Len = (int)( ( Dot && Dot > Slash + 1 ) ? ( Dot - Slash - 1 ) : (long)strlen( Slash + 1 ) );
-        if( Len < 1 || Len >= UVQ_MAX_NAME )
-                Len = UVQ_MAX_NAME - 1;
-        memcpy( Base, Slash + 1, (size_t) Len );
-        Base[Len] = 0;
-
         UVQ_SetStage( "diag file read" );
         Pk.Data = UVQ_ReadWholeFile( Path, &Pk.Size );
         if( !Pk.Data )
         {
                 printf( "  FILE READ FAILED\n" );
-                return;
+                return 1;
         }
         printf( "  file size   : %ld bytes\n", Pk.Size );
 
@@ -1513,7 +1217,7 @@ static void UVQ_DiagFile( const char* Path )
         {
                 printf( "  SUMMARY parse FAILED at stage: %s\n", g_ParseStage );
                 free( Pk.Data );
-                return;
+                return 1;
         }
         printf( "  summary     : ver=%d licensee=%d oldStyle=%d pkgflags=0x%08X\n",
                 Pk.Ver & 0xffff, (int)( (unsigned) Pk.Ver >> 16 ), Pk.OldVer,
@@ -1610,7 +1314,8 @@ static void UVQ_DiagFile( const char* Path )
 
         /* The table trials, verbosely. */
         g_TrialVerbose = 1;
-        if( UVQ_ParseTables( Pk ) )
+        int TablesOK = UVQ_ParseTables( Pk );
+        if( TablesOK )
         {
                 printf( "  TABLES OK   : indexVariant=%d placement=%s FNameNum=%d\n",
                         Pk.IndexVariant,
@@ -1643,7 +1348,8 @@ static void UVQ_DiagFile( const char* Path )
                 printf( "  TABLES FAILED at stage: %s (see trial lines above)\n", g_ParseStage );
         g_TrialVerbose = 0;
 
-        if( UVQ_ParseNames( Pk ) )
+        int NamesOK = UVQ_ParseNames( Pk );
+        if( NamesOK )
                 printf( "  NAMES OK    : flag bytes=%d\n", Pk.NameFlagBytes );
         else
                 printf( "  NAMES FAILED at stage: %s - no flag size lands the name region on a file fact; see the walks above\n",
@@ -1678,10 +1384,7 @@ static void UVQ_DiagFile( const char* Path )
         free( Pk.Names );
         free( Pk.Exports );
         free( Pk.Imports );
-        printf( "  (the parse gates accept a name region ONLY when it lands exactly on the\n"
-                "   next table or on MinSerialOff - a near miss means the file uses a layout\n"
-                "   variant outside {flags 4,1,0} x {objects before/after tables}; send this\n"
-                "   dump back and the missing rule can be added from the evidence.)\n" );
+        return TablesOK && NamesOK ? 0 : 1;
 }
 
 /*---------------------------------------------------------------------------------------
@@ -3554,7 +3257,7 @@ static void UVQ_SinkVAdd( char** Buf, long* Len, long* Cap,
                           const char* Fmt, va_list Va )
 {
         char Tmp[2048];
-        int  N = UVQ_VSNPRINTF( Tmp, sizeof(Tmp) - 1, Fmt, Va );
+        int  N = vsnprintf( Tmp, sizeof(Tmp) - 1, Fmt, Va );
         if( N < 0 )
                 N = 0;
         if( N >= (int) sizeof(Tmp) )
@@ -4019,8 +3722,8 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
         /* Output file: "<key>.VQT" in the output folder - the game System
            folder when a game root was detected (where CIFDrv.dll looks),
            else the current directory.                                  */
-        UVQ_Fmt( FileName, sizeof(FileName), "%s%s%s.VQT", g_OutputDir, UVQ_SLASH, TexPath );
-        if( !UVQ_WriteWholeFile( FileName, OutBuf, FileSize ) )
+        if( UVQ_Fmt( FileName, sizeof(FileName), "%s%s%s.VQT", g_OutputDir, UVQ_SLASH, TexPath ) < 0
+         || !UVQ_WriteWholeFile( FileName, OutBuf, FileSize ) )
         {
                 UVQ_SinkErr( S, "UVQConv: cannot write %s\n", FileName );
                 *Reason = UVQ_R_WRITE;
@@ -4060,7 +3763,7 @@ Done:
 
 /*---------------------------------------------------------------------------------------
         2.2x conversion engine: serial parse/queue, parallel convert,
-        ordered drain.  See the 2.2x note at the top of this file.
+        ordered drain.
 ---------------------------------------------------------------------------------------*/
 
 struct FConvTask
@@ -4235,8 +3938,8 @@ static void UVQ_ConvertAll( int Threads, int ShowProgress )
 #endif
         if( g_NumTasks == 0 )
                 return;
-        while( Threads > 64 ) Threads = 64;
-        while( Threads < 1 )  Threads = 1;
+        if( Threads > 64 ) Threads = 64;
+        if( Threads < 1 )  Threads = 1;
 #ifdef _WIN32
         for( ; Started < Threads; Started++ )
         {
@@ -4382,194 +4085,109 @@ static int UVQ_ExtIs( const char* Name, const char* Ext )
 
 static int UVQ_ProcessPackage( const char* Path, const char* BaseName, FILE* Log, FScanStats* Stats );
 
-/* 2.2: engine-parity scan - walk EXACTLY the [Core.System] Paths patterns
-   of the game's own Unreal.ini.  The full-tree scan covers the standard
-   folders; the ini is where the ENGINE looks, so it also covers installs
-   that keep packages anywhere else.  Every pattern is resolved relative
-   to the System folder (the ini's home), exactly like the engine does. */
+// Resolve each Paths entry independently from the INI's System directory.
+// Keep the directory part of the wildcard when reopening a matching file.
+static void UVQ_ScanPattern( const char* Pattern, const char* SysDir,
+                             int Number, FILE* Log, FScanStats* Stats )
+{
+        char Full[UVQ_MAX_PATH], Dir[UVQ_MAX_PATH];
+        int Absolute = Pattern[0] == '/' || Pattern[0] == '\\' || Pattern[1] == ':';
+        if( UVQ_Fmt( Full, sizeof(Full), "%s%s%s", Absolute ? "" : SysDir,
+                     Absolute ? "" : UVQ_SLASH, Pattern ) < 0 )
+                return;
+
+        for( char* P = Full; *P; ++P )
+                if( *P == '/' || *P == '\\' ) *P = UVQ_SLASH[0];
+        const char* Leaf = strrchr( Full, UVQ_SLASH[0] );
+        if( !Leaf || !Leaf[1] ) return;
+        int Prefix = (int)( Leaf - Full + 1 );
+        memcpy( Dir, Full, Prefix );
+        Dir[Prefix] = 0;
+        UVQ_AddSearchDir( Dir );
+
+        int Found = 0, Tried = 0, Failed = 0;
+#ifdef _WIN32
+        WIN32_FIND_DATAA FD;
+        HANDLE H = FindFirstFileA( Full, &FD );
+        if( H != INVALID_HANDLE_VALUE )
+        {
+                do
+                {
+                        if( FD.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) continue;
+                        const char* Name = FD.cFileName;
+#else
+        DIR* D = opendir( Dir );
+        if( D )
+        {
+                struct dirent* DE;
+                while( (DE = readdir( D )) != NULL )
+                {
+                        const char* Name = DE->d_name;
+                        if( fnmatch( Leaf + 1, Name, 0 ) != 0 ) continue;
+#endif
+                        ++Found;
+                        if( !UVQ_ExtIs( Name, ".utx" ) && !UVQ_ExtIs( Name, ".u" )
+                         && !UVQ_ExtIs( Name, ".unr" ) && !UVQ_ExtIs( Name, ".umx" ) )
+                                continue;
+                        char Buf[UVQ_MAX_PATH], Base[UVQ_MAX_NAME];
+                        ++Tried;
+                        UVQ_SafeCopy( Base, sizeof(Base), Name );
+                        char* Dot = strrchr( Base, '.' );
+                        if( Dot ) *Dot = 0;
+                        if( UVQ_Fmt( Buf, sizeof(Buf), "%s%s", Dir, Name ) < 0
+                         || !UVQ_ProcessPackage( Buf, Base, Log, Stats ) )
+                                ++Failed;
+                }
+#ifdef _WIN32
+                while( FindNextFileA( H, &FD ) );
+                FindClose( H );
+#else
+                closedir( D );
+#endif
+        }
+        Stats->PackagesFailed += Failed;
+        FDrainRange* Range = UVQ_AddRange( 0 );
+        if( Range )
+                UVQ_SinkOut( &Range->Sink,
+                        "ini path %2d: '%s' -> %d file(s), %d package(s), %d failed\n",
+                        Number, Full, Found, Tried, Failed );
+}
+
 static void UVQ_ScanIniPaths( FILE* Log, FScanStats* Stats, const char* Root )
 {
-        char SysDir[UVQ_MAX_PATH];
-        char IniPath[UVQ_MAX_PATH];
-        char* Data;
-        long Size = 0;
-        char* Line;
-        int   InCore = 0;
-        int   PatNum = 0;
+        char SysDir[UVQ_MAX_PATH], IniPath[UVQ_MAX_PATH], Line[UVQ_MAX_PATH + 16];
+        if( !Root || !Root[0] ||
+            UVQ_Fmt( SysDir, sizeof(SysDir), "%s%sSystem", Root, UVQ_SLASH ) < 0 )
+                return;
+        const char* Names[] = { "Unreal.ini", "UnrealTournament.ini" };
+        FILE* Ini = NULL;
+        for( int I = 0; I < 2 && !Ini; ++I )
+                if( UVQ_Fmt( IniPath, sizeof(IniPath), "%s%s%s", SysDir, UVQ_SLASH, Names[I] ) >= 0 )
+                        Ini = fopen( IniPath, "r" );
+        if( !Ini ) return;
 
-        if( !Root || !Root[0] )
-                return;
-        UVQ_Fmt( SysDir, sizeof(SysDir), "%s%sSystem", Root, UVQ_SLASH );
-        if( !UVQ_IsDir( SysDir ) )
-                return;
-        UVQ_Fmt( IniPath, sizeof(IniPath), "%s%sUnreal.ini", SysDir, UVQ_SLASH );
-        Data = (char*) UVQ_ReadWholeFile( IniPath, &Size );
-        if( !Data )
+        int InCore = 0, Number = 0;
+        while( fgets( Line, sizeof(Line), Ini ) )
         {
-                FDrainRange* Rg = UVQ_AddRange( 0 );
-                if( Rg )
-                        UVQ_SinkLog( &Rg->Sink,
-                                "ini paths   : %s not found - tree scan only\n", IniPath );
-                else if( Log )
-                        fprintf( Log, "ini paths   : %s not found - tree scan only\n", IniPath );
-                return;
-        }
-
-        Line = Data;
-        while( Line && *Line )
-        {
-                char* Eol = strchr( Line, '\n' );
-                char  Buf[UVQ_MAX_PATH];
-                char* P;
-                int   Len;
-                if( Eol )
-                        *Eol = 0;
-                Len = (int) strlen( Line );
-                while( Len > 0 && ( Line[Len-1] == '\r' || Line[Len-1] == ' ' || Line[Len-1] == '\t' ) )
-                        Line[--Len] = 0;
-                if( Len > 1 && Line[0] == '[' )
+                if( !strchr( Line, '\n' ) && !feof( Ini ) )
                 {
-                        InCore = ( strncmp( Line, "[Core.System]", 13 ) == 0 ) ? 1 : 0;
+                        int Ch;
+                        do { Ch = fgetc( Ini ); } while( Ch != EOF && Ch != '\n' );
+                        continue;
                 }
-                else if( InCore && Len > 6 )
+                char* Key = Line + strspn( Line, " \t" );
+                size_t Len = strlen( Key );
+                while( Len && isspace( (unsigned char)Key[Len-1] ) ) Key[--Len] = 0;
+                if( *Key == '[' )
+                        InCore = UVQ_PathSame( Key, "[Core.System]" );
+                else if( InCore && Len > 6 && Key[5] == '=' )
                 {
-                        /* case-insensitive "Paths=" prefix */
-                        if( ( Line[0] == 'P' || Line[0] == 'p' )
-                        &&  ( Line[1] == 'A' || Line[1] == 'a' )
-                        &&  ( Line[2] == 'T' || Line[2] == 't' )
-                        &&  ( Line[3] == 'H' || Line[3] == 'h' )
-                        &&  ( Line[4] == 'S' || Line[4] == 's' )
-                        &&    Line[5] == '=' )
-                        {
-                                char  Pattern[UVQ_MAX_PATH];
-                                char  Full[UVQ_MAX_PATH];
-                                char  Base[UVQ_MAX_NAME];
-                                int   Found = 0, Tried = 0, Failed = 0;
-                                UVQ_SafeCopy( Pattern, sizeof(Pattern), Line + 6 );
-                                P = Pattern;
-                                /* resolve "../" and ".\" against SysDir */
-                                for( ;; )
-                                {
-                                        if( ( P[0] == '.' && P[1] == '.' )
-                                        &&  ( P[2] == '\\' || P[2] == '/' ) )
-                                        {
-                                                char* Cut;
-                                                P += 3;
-                                                Cut = SysDir + strlen( SysDir );
-                                                while( Cut > SysDir && *Cut != '\\' && *Cut != '/' )
-                                                        Cut--;
-                                                if( Cut > SysDir )
-                                                        *Cut = 0;
-                                                continue;
-                                        }
-                                        if( P[0] == '.' && ( P[1] == '\\' || P[1] == '/' ) )
-                                        {
-                                                P += 2;
-                                                continue;
-                                        }
-                                        break;
-                                }
-                                UVQ_Fmt( Full, sizeof(Full), "%s%s%s", SysDir, UVQ_SLASH, P );
-                                PatNum++;
-#ifdef _WIN32
-                                {
-                                        WIN32_FIND_DATAA FD;
-                                        HANDLE H = FindFirstFileA( Full, &FD );
-                                        if( H != INVALID_HANDLE_VALUE )
-                                        {
-                                                do
-                                                {
-                                                        char* Dot;
-                                                        if( FD.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
-                                                                continue;
-                                                        UVQ_SafeCopy( Base, sizeof(Base), FD.cFileName );
-                                                        Dot = strrchr( Base, '.' );
-                                                        if( Dot )
-                                                                *Dot = 0;
-                                                        UVQ_Fmt( Buf, sizeof(Buf), "%s%s%s",
-                                                                 SysDir, UVQ_SLASH, FD.cFileName );
-                                                        Found++;
-                                                        if( !UVQ_ExtIs( FD.cFileName, ".utx" )
-                                                        &&  !UVQ_ExtIs( FD.cFileName, ".u" )
-                                                        &&  !UVQ_ExtIs( FD.cFileName, ".unr" )
-                                                        &&  !UVQ_ExtIs( FD.cFileName, ".umx" ) )
-                                                                continue;
-                                                        Tried++;
-                                                        if( !UVQ_ProcessPackage( Buf, Base, Log, Stats ) )
-                                                                Failed++;
-                                                }
-                                                while( FindNextFileA( H, &FD ) );
-                                                FindClose( H );
-                                        }
-                                }
-#else
-                                {
-                                        char DirOnly[UVQ_MAX_PATH];
-                                        char* Slash = strrchr( Full, '/' );
-                                        DIR* D;
-                                        struct dirent* DE;
-                                        if( Slash )
-                                        {
-                                                UVQ_SafeCopy( DirOnly, sizeof(DirOnly), Full );
-                                                DirOnly[ Slash - Full ] = 0;
-                                                Slash++;
-                                        }
-                                        else
-                                        {
-                                                UVQ_SafeCopy( DirOnly, sizeof(DirOnly), "." );
-                                                Slash = Full;
-                                        }
-                                        D = opendir( DirOnly );
-                                        if( D )
-                                        {
-                                                while( (DE = readdir( D )) != NULL )
-                                                {
-                                                        char* Dot;
-                                                        if( fnmatch( Slash, DE->d_name, 0 ) != 0 )
-                                                                continue;
-                                                        UVQ_SafeCopy( Base, sizeof(Base), DE->d_name );
-                                                        Dot = strrchr( Base, '.' );
-                                                        if( Dot )
-                                                                *Dot = 0;
-                                                        UVQ_Fmt( Buf, sizeof(Buf), "%s%s%s",
-                                                                 DirOnly, UVQ_SLASH, DE->d_name );
-                                                        Found++;
-                                                        if( !UVQ_ExtIs( DE->d_name, ".utx" )
-                                                        &&  !UVQ_ExtIs( DE->d_name, ".u" )
-                                                        &&  !UVQ_ExtIs( DE->d_name, ".unr" )
-                                                        &&  !UVQ_ExtIs( DE->d_name, ".umx" ) )
-                                                                continue;
-                                                        Tried++;
-                                                        if( !UVQ_ProcessPackage( Buf, Base, Log, Stats ) )
-                                                                Failed++;
-                                                }
-                                                closedir( D );
-                                        }
-                                }
-#endif
-                                {
-                                        FDrainRange* Rg = UVQ_AddRange( 0 );
-                                        if( Rg )
-                                                UVQ_SinkOut( &Rg->Sink,
-                                                        "ini path %2d: '%s' -> %d file(s), %d package(s), %d failed\n",
-                                                        PatNum, Full, Found, Tried, Failed );
-                                        else
-                                        {
-                                                printf( "ini path %2d: '%s' -> %d file(s), %d package(s), %d failed\n",
-                                                        PatNum, Full, Found, Tried, Failed );
-                                                if( Log )
-                                                        fprintf( Log, "ini path %2d: '%s' -> %d file(s), %d package(s), %d failed\n",
-                                                                 PatNum, Full, Found, Tried, Failed );
-                                        }
-                                }
-                        }
+                        Key[5] = 0;
+                        if( UVQ_PathSame( Key, "Paths" ) )
+                                UVQ_ScanPattern( Key + 6, SysDir, ++Number, Log, Stats );
                 }
-                if( Eol )
-                        Line = Eol + 1;
-                else
-                        break;
         }
-        free( Data );
+        fclose( Ini );
 }
 
 static void UVQ_ScanDir( const char* Dir, FILE* Log, FScanStats* Stats, int Depth )
@@ -4784,45 +4402,43 @@ int main( int argc, char** argv )
         int   R;
         int   Threads = 0;            /* 2.2x: 0 = one per logical CPU  */
 
-        /* 2.3: /DIAG <file> - dump one package's anatomy and exit (before
-           any scan/store/thread setup; prints to stdout). */
-        if( argc >= 3
-        &&  ( strcmp( argv[1], "/DIAG" ) == 0 || strcmp( argv[1], "/diag" ) == 0
-           || strcmp( argv[1], "-diag" )  == 0 || strcmp( argv[1], "-DIAG" )  == 0 ) )
+        if( argc > 1 && ( UVQ_PathSame( argv[1], "/diag" ) || UVQ_PathSame( argv[1], "-diag" ) ) )
         {
-                UVQ_DiagFile( argv[2] );
-                return 0;
+                if( argc == 3 ) return UVQ_DiagFile( argv[2] );
+                fprintf( stderr, "usage: UVQConv /DIAG <package file>\n" );
+                return 1;
         }
 
         for( Arg=1; Arg<argc; Arg++ )
         {
                 if( argv[Arg][0] == '-' && argv[Arg][1] == 't' )
                 {
-                        /* 2.2x: -tN worker threads. */
-                        Threads = atoi( argv[Arg] + 2 );
-                        if( Threads < 1 )
-                                Threads = 1;
-                        if( Threads > 64 )
-                                Threads = 64;
+                        char* End;
+                        long N = strtol( argv[Arg] + 2, &End, 10 );
+                        if( *End || N < 1 || N > 64 )
+                        {
+                                fprintf( stderr, "UVQConv: expected -t1 through -t64\n" );
+                                return 1;
+                        }
+                        Threads = (int)N;
                         continue;
                 }
                 if( argv[Arg][0] == '-' )
                 {
                         printf( "UVQConv 2.9 - Unreal 1 / UT432 texture -> ATI Rage Pro VQ converter\n" );
-                        printf( "        (Windows 10 multithreaded build - same .VQT output)\n" );
-                        printf( "usage: UVQConv [-tN] [RootDir]   |   UVQConv /DIAG <package file>\n" );
-                        printf( "  /DIAG prints one package's complete parse anatomy (summary,\n" );
-                        printf( "  name-region walks, table trials, first objects) to stdout -\n" );
-                        printf( "  the evidence needed to diagnose any remaining rejection.\n" );
-                        printf( "usage: UVQConv [-tN] [RootDir]\n" );
-                        printf( "  -tN   convert with N worker threads (default: one per\n" );
-                        printf( "        logical CPU, max 64).\n" );
-                        printf( "  scans RootDir (default: auto-detected game folder, else the\n" );
-                        printf( "  current directory) for *.utx / *.u / *.unr / *.umx and writes\n" );
-                        printf( "  one <Package>.<Group...>.<Texture>.VQT file per texture into\n" );
-                        printf( "  the game's System folder (or the current directory when no\n" );
-                        printf( "  game folder is found).  Details go to UVQConv.log there.\n" );
+                        printf( "usage: UVQConv [-tN] [RootDir] | UVQConv /DIAG <package file>\n" );
+                        printf( "  -tN    use 1 to 64 workers (default: one per logical CPU, up to 64)\n" );
+                        printf( "  /DIAG  inspect one package without converting it\n" );
+                        printf( "Scans game packages and writes VQT files and UVQConv.log to the game's\n" );
+                        printf( "System directory, or the working directory outside a game tree.\n" );
+                        if( strcmp( argv[Arg], "-h" ) && strcmp( argv[Arg], "--help" ) )
+                                return 1;
                         return 0;
+                }
+                if( Root || !argv[Arg][0] )
+                {
+                        fprintf( stderr, "UVQConv: expected one scan directory\n" );
+                        return 1;
                 }
                 Root = argv[Arg];
         }
@@ -4837,7 +4453,27 @@ int main( int argc, char** argv )
            System).  A bare run from the game's System folder therefore
            converts the whole game tree. */
         g_GameRoot[0] = 0;
-        UVQ_DetectGameRoot( g_GameRoot, sizeof(g_GameRoot) );
+        // An explicit folder selects its own game, even if we are running
+        // from another installation. Resolve relative paths before walking up.
+        if( Root )
+        {
+#ifdef _WIN32
+                DWORD N = GetFullPathNameA( Root, sizeof(RootBuf), RootBuf, NULL );
+                if( !N || N >= sizeof(RootBuf) || !UVQ_IsDir( RootBuf ) )
+#else
+                char* Absolute = realpath( Root, NULL );
+                int Valid = Absolute && UVQ_Fmt( RootBuf, sizeof(RootBuf), "%s", Absolute ) >= 0;
+                free( Absolute );
+                if( !Valid || !UVQ_IsDir( RootBuf ) )
+#endif
+                {
+                        fprintf( stderr, "UVQConv: cannot open scan directory %s\n", Root );
+                        return 1;
+                }
+                Root = RootBuf;
+        }
+        else
+                UVQ_DetectGameRoot( g_GameRoot, sizeof(g_GameRoot) );
 
         /* Scan root: an explicit argument wins.  Otherwise the game root
            when the CWD or the exe folder sits inside it, else the CWD. */

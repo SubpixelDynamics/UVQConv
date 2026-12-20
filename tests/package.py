@@ -1,8 +1,9 @@
-"""Generate small v68 and v69 packages with one RGB16 texture. Run in a scratch folder."""
+"""Generate small v68 and v69 packages with one RGB16 texture."""
+from hashlib import sha256
 from pathlib import Path
 from struct import pack,unpack_from
 from subprocess import run
-import sys
+from tempfile import TemporaryDirectory
 def index(v):
     assert 0<=v<8192
     return bytes([v]) if v<64 else bytes([64|(v&63),v>>6])
@@ -23,25 +24,26 @@ data=header+nt+imports+exports
 assert len(data)==offset
 outputs=[]
 for arch in ['x86','x64']:
-    root=Path('fixture-'+arch)
-    root.mkdir(exist_ok=True)
-    (root/'Synthetic.utx').write_bytes(data+obj)
-    out=root/'Synthetic.Patch.VQT'
-    if out.exists(): out.unlink()
-    run([str(Path('UVQConv-'+arch+'.exe').resolve()),'-t2','.'],cwd=root,check=True)
-    v=out.read_bytes()
-    assert unpack_from('<4sIIII',v)==(b'1tqv',64,64,0x800f,0)
-    assert len(v)==2068+1024+256+64+16
-    black=sum(unpack_from('<H',v,20+8*i)[0]==0 for i in v[2068:3092])
-    print(arch,'black blocks',black)
-    assert not black
-    outputs.append(v)
-    # UT432 uses the same summary layout with package version 69.
-    (root/'Tournament.utx').write_bytes(data[:4]+pack('<I',69)+data[8:]+obj)
-    ut=root/'Tournament.Patch.VQT'
-    if ut.exists(): ut.unlink()
-    run([str(Path('UVQConv-'+arch+'.exe').resolve()),'-t2','.'],cwd=root,check=True)
-    assert ut.read_bytes()==v
-    print(arch, 'v69 matches v68')
+    with TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        (root/'Synthetic.utx').write_bytes(data+obj)
+        out=root/'Synthetic.Patch.VQT'
+        run([str(Path('UVQConv-'+arch+'.exe').resolve()),'-t2','.'],cwd=root,check=True)
+        v=out.read_bytes()
+        assert unpack_from('<4sIIII',v)==(b'1tqv',64,64,0x800f,0)
+        assert len(v)==2068+1024+256+64+16
+        black=sum(unpack_from('<H',v,20+8*i)[0]==0 for i in v[2068:3092])
+        print(arch,'black blocks',black)
+        assert not black
+        outputs.append(v)
+        # CIFDrv uses the v68 output as tests/Synthetic.Patch.VQT.
+        assert sha256(v).hexdigest() == 'e806ba915408979e58f62cc707e939effccad3749c5f99453f9d4fd48e83b870'
+        # UT432 uses the same summary layout with package version 69.
+        (root/'Synthetic.utx').unlink()
+        (root/'Tournament.utx').write_bytes(data[:4]+pack('<I',69)+data[8:]+obj)
+        ut=root/'Tournament.Patch.VQT'
+        run([str(Path('UVQConv-'+arch+'.exe').resolve()),'-t2','.'],cwd=root,check=True)
+        assert ut.read_bytes()==v
+        print(arch, 'v69 matches v68')
 assert outputs[0]==outputs[1]
 print('VQT identical on both architectures')

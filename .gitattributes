@@ -11,3 +11,6 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.VQT binary
+*.cpp whitespace=cr-at-eol
+*.h whitespace=cr-at-eol
+*.int whitespace=cr-at-eol

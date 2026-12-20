@@ -22,7 +22,15 @@ writes `.VQT` files and `UVQConv.log` in System for a recognised game installati
 Inspect the log for skips and failures. Copy the generated sidecars to the
 matching game's System folder on the target PC. Keep the original packages.
 
-The diagnostic command inspects one package. It does not run a conversion.
+An explicit game folder takes precedence over the launch directory. The
+converter also scans external package locations listed under `[Core.System]`
+in `System\Unreal.ini` or, if absent, `System\UnrealTournament.ini`. Relative
+`Paths=` entries resolve from System. Outside a game tree output goes to
+the working directory.
+
+The diagnostic command inspects one package without converting it. It returns
+a nonzero status for a missing file or a failed summary, table or name parse.
+Use `--help` for the command syntax. Worker counts must be between 1 and 64.
 
 ## Build and test
 
