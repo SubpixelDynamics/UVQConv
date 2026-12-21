@@ -8,9 +8,11 @@ from palette import idx
 
 
 def package(fmt, pixels, *, early=False, extended=False, masked=False,
-            indexed=False, alpha=False, invalid_name=False, count=1):
+            indexed=False, alpha=False, invalid_name=False, count=1, font=False):
     names = ['None', 'Core', 'Class', 'Texture', 'Palette', 'Patch', 'Engine',
              'Package', 'Colors', 'Format', 'bMasked', 'FootstepSound', 'bAlphaBlend']
+    if font:
+        names[4] = 'Font'
     if early:
         names.append('unused\x10')
     if invalid_name:
@@ -32,7 +34,7 @@ def package(fmt, pixels, *, early=False, extended=False, masked=False,
     pal = bytes([0,2,0,0,0,255,255,0,0,255])
     et = b''
     for cls,name,pos,data in [(-2,5,start,tex), (-3,8,start+len(tex),pal)]:
-        et += idx(cls) + bytes(1) + pack('<iBI',0,name,256 if extended else 0)
+        et += idx(cls) + bytes(1) + pack('<iBI',2 if font and name == 5 else 0,name,256 if extended else 0)
         if extended:
             et += pack('<I',0x330d)
         et += idx(len(data)) + idx(pos)
@@ -58,6 +60,7 @@ def convert(arch):
         cases = {
             'Extended': package(0,bytes([1])*4096,extended=True,indexed=True),
             'Early': package(0,bytes([1])*4096,early=True),
+            'FontPage': package(3,red,font=True),
             'BC1': package(3,red),
             'BC3': package(7,opaque),
             'Runs': package(19,bytes([0,1])+bytes([0xc0])*64),
@@ -85,7 +88,7 @@ def convert(arch):
         for name,data in out.items():
             expected = (0xf800,0,0xf800,0) if name in masks else (0xf800,)*4
             assert all(unpack_from('<4H',data,20+8*i)==expected for i in set(data[2068:3092]))
-        assert b'10 converted, 1 intentionally excluded, 2 unsupported, 4 failed' in result.stdout
+        assert b'10 converted, 2 intentionally excluded, 2 unsupported, 4 failed' in result.stdout
         bad = root/'Broken.utx'
         bad.write_bytes(cases['Extended'][:-4])
         diag = run([exe,'/DIAG',bad],cwd=root,capture_output=True)

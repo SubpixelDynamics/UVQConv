@@ -6,6 +6,10 @@ These compressed textures use less video memory. UVQConv writes a separate
 `.VQT` file for each converted texture and leaves the original game packages
 unchanged.
 
+UVQConv skips texture pages owned by Unreal font objects to preserve text
+quality. It leaves any previously converted pages on disk. Use a CIFDrv
+build that ignores font `.VQT` files if you already converted those pages.
+
 See the conversion results and known limitations for
 [Unreal Gold and Unreal 226f](UNREAL-COVERAGE.md) and
 [Unreal Tournament (1999)](UT-COVERAGE.md).
@@ -66,7 +70,7 @@ Each skipped texture falls into one of three groups.
 
 | Result | Meaning |
 | --- | --- |
-| Intentionally excluded | The texture is too small, saves no memory, has no stored pixels or needs the game to generate them. |
+| Intentionally excluded | The texture is a font page, is too small, saves no memory, has no stored pixels or needs the game to generate them. |
 | Unsupported | The texture exceeds 1,024 pixels on either axis, requires blended alpha or uses an unsupported format. |
 | Failed | UVQConv could not read the texture or its palette, allocate memory or write the file. Search the log for the texture name and check the reported reason. |
 

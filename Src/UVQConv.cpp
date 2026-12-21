@@ -3480,6 +3480,7 @@ enum
         UVQ_R_WRITE,
         UVQ_R_LARGE,
         UVQ_R_ALPHA,
+        UVQ_R_FONT,
         UVQ_R_COMPANION,
         UVQ_NUM_REASONS
 };
@@ -3492,6 +3493,7 @@ static const char* UVQ_ReasonText( int R )
                 case UVQ_R_CONVERTED: return "converted";
                 case UVQ_R_ALPHA:     return "blended alpha cannot be represented by a VQT colour key";
                 case UVQ_R_PARSE:     return "object parse failed";
+                case UVQ_R_FONT:      return "font page kept at original quality";
                 case UVQ_R_COMPANION: return "unsupported or invalid native/compressed mip pair";
                 case UVQ_R_ENGINE:    return "engine-generated (bParametric/bRealtime), driver keeps the live engine bits";
                 case UVQ_R_NOMIPS:    return "no pixel data stored";
@@ -3527,7 +3529,7 @@ struct FScanStats
 
 static void UVQ_ReportCoverage( FILE* Stream, const FScanStats& Stats )
 {
-        int Excluded = Stats.Reasons[UVQ_R_SMALL] + Stats.Reasons[UVQ_R_ENGINE] + Stats.Reasons[UVQ_R_NOMIPS];
+        int Excluded = Stats.Reasons[UVQ_R_FONT] + Stats.Reasons[UVQ_R_SMALL] + Stats.Reasons[UVQ_R_ENGINE] + Stats.Reasons[UVQ_R_NOMIPS];
         int Unsupported = Stats.Reasons[UVQ_R_FORMAT] + Stats.Reasons[UVQ_R_LARGE] + Stats.Reasons[UVQ_R_ALPHA];
         fprintf( Stream, "Textures: %d converted, %d intentionally excluded, %d unsupported, %d failed\n",
                  Stats.Converted, Excluded, Unsupported, Stats.Skipped - Excluded - Unsupported );
@@ -3577,6 +3579,18 @@ static int UVQ_ConvertTexture( FPackage& Pk, int ExportIndex, const char* Search
         }
 
         {
+                // The immediate outer of a font page is a Font export.
+                // Package and texture names alone cannot distinguish glyphs.
+                i32 Owner = Pk.Exports[ExportIndex].PackageIndex;
+                if( Owner > 0 && Owner <= Pk.ExportCount )
+                {
+                        const char* Class = UVQ_ClassOfExport( Pk, Owner-1 );
+                        if( Class && _stricmp(Class,"Font")==0 )
+                        {
+                                *Reason = UVQ_R_FONT;
+                                goto Done;
+                        }
+                }
                 // Preserve the distinction between unsupported formats and invalid data.
                 int ParseWhy = 0;
                 if( !UVQ_ParseTexture( Pk, ExportIndex, Props, EngineMips, NumEngineMips, ParseWhy ) )
