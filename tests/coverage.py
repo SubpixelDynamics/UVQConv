@@ -78,7 +78,8 @@ def convert(arch):
             'BadName': package(0,bytes([1])*4096,early=True,invalid_name=True),
         }
         for name, data in cases.items():
-            (root/(name+'.utx')).write_bytes(data)
+            ext = '.dx' if name == 'FontPage' else '.utx'
+            (root/(name+ext)).write_bytes(data)
         result = run([exe,'-t4','.'],cwd=root,capture_output=True,check=True)
         out = {p.name.split('.')[0]:p.read_bytes() for p in root.glob('*.VQT')}
         masks = {'Mask','MaskRuns','MaskBC1','MaskBC3'}
@@ -88,6 +89,7 @@ def convert(arch):
         for name,data in out.items():
             expected = (0xf800,0,0xf800,0) if name in masks else (0xf800,)*4
             assert all(unpack_from('<4H',data,20+8*i)==expected for i in set(data[2068:3092]))
+        assert b'font page kept at original quality): 1' in result.stdout
         assert b'10 converted, 2 intentionally excluded, 2 unsupported, 4 failed' in result.stdout
         bad = root/'Broken.utx'
         bad.write_bytes(cases['Extended'][:-4])

@@ -1,4 +1,4 @@
-// UVQConv 3.0 converts Unreal and UT textures to ATI CIF VQ sidecars.
+// UVQConv converts Unreal, UT and Deus Ex textures to ATI CIF VQ sidecars.
 // Parse and queue packages serially, encode textures on worker threads,
 // then report results in scan order. Each texture has a private codebook.
 // The 1tqv format uses RGB565 words and one index per 2x2 block.
@@ -42,6 +42,7 @@ typedef long long      i64;
 ---------------------------------------------------------------------------------------*/
 
 #define UVQ_FILE_TAG        0x9E2A83C1u   /* UnObjVer.h PACKAGE_FILE_TAG   */
+#define UVQ_VERSION         "3.1"
 #define UVQ_VER_MIN         60            /* UnObjVer.h PACKAGE_MIN_VERSION */
 #define UVQ_VER_MAX         69            /* UnObjVer.h PACKAGE_FILE_VERSION */
 
@@ -1484,12 +1485,14 @@ static void UVQ_StoreLock( void )   { pthread_mutex_lock( &g_StoreLock ); }
 static void UVQ_StoreUnlock( void ) { pthread_mutex_unlock( &g_StoreLock ); }
 #endif
 
+static const char* const UVQ_PackageExts[] = { ".utx", ".u", ".unr", ".umx", ".dx" };
+static const int UVQ_NumPackageExts = sizeof(UVQ_PackageExts) / sizeof(UVQ_PackageExts[0]);
+
 /* Locate "<BaseName>.<ext>" in SearchDir, then the auto-detected game
    folders (Textures\, System\, root) - Unreal's package namespace is
    flat across the game tree. */
 static int UVQ_FindPackageFile( const char* BaseName, const char* SearchDir, char* Out, size_t OutSize )
 {
-        static const char* Exts[] = { ".utx", ".u", ".unr", ".umx" };
         const char* Dirs[1 + 8];
         int  NumDirs = 0;
         int  D, E;
@@ -1499,10 +1502,10 @@ static int UVQ_FindPackageFile( const char* BaseName, const char* SearchDir, cha
                 Dirs[ NumDirs++ ] = g_SearchDirs[D];
         for( D=0; D<NumDirs; D++ )
         {
-                for( E=0; E<4; E++ )
+                for( E=0; E<UVQ_NumPackageExts; E++ )
                 {
                         char Path[UVQ_MAX_PATH];
-                        UVQ_Fmt( Path, sizeof(Path), "%s%s%s%s", Dirs[D], UVQ_SLASH, BaseName, Exts[E] );
+                        UVQ_Fmt( Path, sizeof(Path), "%s%s%s%s", Dirs[D], UVQ_SLASH, BaseName, UVQ_PackageExts[E] );
                         if( UVQ_FileExists( Path ) )
                         {
                                 UVQ_SafeCopy( Out, OutSize, Path );
@@ -4253,6 +4256,14 @@ static int UVQ_ExtIs( const char* Name, const char* Ext )
         return 1;
 }
 
+static int UVQ_IsPackageName( const char* Name )
+{
+        for( int E=0; E<UVQ_NumPackageExts; E++ )
+                if( UVQ_ExtIs( Name, UVQ_PackageExts[E] ) )
+                        return 1;
+        return 0;
+}
+
 static int UVQ_ProcessPackage( const char* Path, const char* BaseName, FILE* Log, FScanStats* Stats );
 
 // Resolve each Paths entry independently from the INI's System directory.
@@ -4296,8 +4307,7 @@ static void UVQ_ScanPattern( const char* Pattern, const char* SysDir,
                         if( fnmatch( Leaf + 1, Name, 0 ) != 0 ) continue;
 #endif
                         ++Found;
-                        if( !UVQ_ExtIs( Name, ".utx" ) && !UVQ_ExtIs( Name, ".u" )
-                         && !UVQ_ExtIs( Name, ".unr" ) && !UVQ_ExtIs( Name, ".umx" ) )
+                        if( !UVQ_IsPackageName( Name ) )
                                 continue;
                         char Buf[UVQ_MAX_PATH], Base[UVQ_MAX_NAME];
                         ++Tried;
@@ -4329,9 +4339,9 @@ static void UVQ_ScanIniPaths( FILE* Log, FScanStats* Stats, const char* Root )
         if( !Root || !Root[0] ||
             UVQ_Fmt( SysDir, sizeof(SysDir), "%s%sSystem", Root, UVQ_SLASH ) < 0 )
                 return;
-        const char* Names[] = { "Unreal.ini", "UnrealTournament.ini" };
+        const char* Names[] = { "Unreal.ini", "UnrealTournament.ini", "DeusEx.ini" };
         FILE* Ini = NULL;
-        for( int I = 0; I < 2 && !Ini; ++I )
+        for( size_t I = 0; I < sizeof(Names)/sizeof(Names[0]) && !Ini; ++I )
                 if( UVQ_Fmt( IniPath, sizeof(IniPath), "%s%s%s", SysDir, UVQ_SLASH, Names[I] ) >= 0 )
                         Ini = fopen( IniPath, "r" );
         if( !Ini ) return;
@@ -4369,11 +4379,10 @@ static void UVQ_ScanDir( const char* Dir, FILE* Log, FScanStats* Stats, int Dept
         char Pattern[UVQ_MAX_PATH];
         WIN32_FIND_DATAA FD;
         HANDLE H;
-        static const char* Exts[] = { "*.utx", "*.u", "*.unr", "*.umx" };
         int E;
-        for( E=0; E<4; E++ )
+        for( E=0; E<UVQ_NumPackageExts; E++ )
         {
-                UVQ_Fmt( Pattern, sizeof(Pattern), "%s%s%s", Dir, UVQ_SLASH, Exts[E] );
+                UVQ_Fmt( Pattern, sizeof(Pattern), "%s%s*%s", Dir, UVQ_SLASH, UVQ_PackageExts[E] );
                 H = FindFirstFileA( Pattern, &FD );
                 if( H == INVALID_HANDLE_VALUE )
                         continue;
@@ -4418,8 +4427,7 @@ static void UVQ_ScanDir( const char* Dir, FILE* Log, FScanStats* Stats, int Dept
         struct dirent* DE;
         while( (DE = readdir( D )) != NULL )
         {
-                if( UVQ_ExtIs( DE->d_name, ".utx" ) || UVQ_ExtIs( DE->d_name, ".u" )
-                ||  UVQ_ExtIs( DE->d_name, ".unr" ) || UVQ_ExtIs( DE->d_name, ".umx" ) )
+                if( UVQ_IsPackageName( DE->d_name ) )
                 {
                         UVQ_Fmt( Full, sizeof(Full), "%s%s%s", Dir, UVQ_SLASH, DE->d_name );
                         char Base[UVQ_MAX_NAME];
@@ -4546,7 +4554,7 @@ static int UVQ_ProcessPackage( const char* Path, const char* BaseName, FILE* Log
 
 /*---------------------------------------------------------------------------------------
         main: UVQConv [RootDir]
-        Scans RootDir for *.utx / *.u / *.unr / *.umx and writes one
+        Scans RootDir for *.utx / *.u / *.unr / *.umx / *.dx and writes one
         "<Package>.<Group...>.<Texture>.VQT" file per texture.  Output
         folder, in order of preference:
           1. <auto-detected game root>\System  (where CIFDrv.dll lives)
@@ -4605,7 +4613,7 @@ int main( int argc, char** argv )
                 }
                 if( argv[Arg][0] == '-' )
                 {
-                        printf( "UVQConv 3.0 - Unreal 1 / UT432 texture -> ATI Rage Pro VQ converter\n" );
+                        printf( "UVQConv " UVQ_VERSION " - Unreal / UT / Deus Ex texture -> ATI Rage Pro VQ converter\n" );
                         printf( "usage: UVQConv [-tN] [RootDir] | UVQConv /DIAG <package file>\n" );
                         printf( "  -tN    use 1 to 64 workers (default: one per logical CPU, up to 64)\n" );
                         printf( "  /DIAG  inspect one package without converting it\n" );
@@ -4737,7 +4745,7 @@ int main( int argc, char** argv )
                 Threads = UVQ_DefaultThreads();
         if( Threads > 64 )
                 Threads = 64;
-        printf( "UVQConv 3.0 - Unreal 1 / UT432 textures -> ATI Rage Pro CIF VQ (.VQT)  [multithreaded]\n" );
+        printf( "UVQConv " UVQ_VERSION " - Unreal / UT / Deus Ex textures -> ATI Rage Pro CIF VQ (.VQT)  [multithreaded]\n" );
         printf( "  scanning  : %s%s\n", Root, AutoRoot ? " (auto-detected game folder)" : "" );
         printf( "  output    : %s\n", g_OutputDir );
         printf( "  game root : %s\n", g_GameRoot[0] ? g_GameRoot : "(none detected)" );
@@ -4745,7 +4753,7 @@ int main( int argc, char** argv )
         printf( "  log       : %s\n", LogPath );
         if( Log )
         {
-                fprintf( Log, "UVQConv 3.0 log (threads: %d)\n", Threads );
+                fprintf( Log, "UVQConv " UVQ_VERSION " log (threads: %d)\n", Threads );
                 fprintf( Log, "scanning  : %s%s\n", Root, AutoRoot ? " (auto-detected game folder)" : "" );
                 fprintf( Log, "output    : %s\n", g_OutputDir );
                 fprintf( Log, "game root : %s\n", g_GameRoot[0] ? g_GameRoot : "(none detected)" );
@@ -4793,7 +4801,7 @@ int main( int argc, char** argv )
         g_LogMirror = NULL;
         if( Stats.PackagesOK + Stats.PackagesFailed == 0 )
         {
-                printf( "\n  No Unreal package files (*.utx/*.u/*.unr/*.umx) found under\n" );
+                printf( "\n  No Unreal package files (*.utx/*.u/*.unr/*.umx/*.dx) found under\n" );
                 printf( "  %s\n", Root );
                 printf( "  Run UVQConv with the game root folder as the argument, e.g.:\n" );
                 printf( "      UVQConv C:\\UNREALGOLD\n" );

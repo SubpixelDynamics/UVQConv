@@ -1,6 +1,6 @@
-# UVQConv
+# UVQConv 3.1
 
-UVQConv converts textures from Unreal Gold and Unreal Tournament (1999) into
+UVQConv converts textures from Unreal Gold, Unreal Tournament (1999) and Deus Ex into
 vector-quantized textures for the CIFDrv renderer on ATI Rage Pro cards.
 These compressed textures use less video memory. UVQConv writes a separate
 `.VQT` file for each converted texture and leaves the original game packages
@@ -11,8 +11,9 @@ quality. It leaves any previously converted pages on disk. Use a CIFDrv
 build that ignores font `.VQT` files if you already converted those pages.
 
 See the conversion results and known limitations for
-[Unreal Gold and Unreal 226f](UNREAL-COVERAGE.md) and
-[Unreal Tournament (1999)](UT-COVERAGE.md).
+[Unreal Gold and Unreal 226f](UNREAL-COVERAGE.md),
+[Unreal Tournament (1999)](UT-COVERAGE.md) and
+[Deus Ex](DEUSEX-COVERAGE.md).
 
 ## Download
 
@@ -44,6 +45,16 @@ in the game, you also need CIFDrv, which is available separately.
    UVQCONV-WIN10.BAT "D:\Games\Unreal Tournament"
    ```
 
+   **Deus Ex**
+
+   ```bat
+   UVQCONV-WIN10.BAT "D:\Games\Deus Ex"
+   ```
+
+   Use the full game folder. All 83 maps on the Deus Ex 1.002f retail CD
+   reference textures stored in other packages. Scanning the `.dx` maps
+   alone won't produce texture files for those levels.
+
 4. Check the conversion summary and open `System\UVQConv.log` for details
    about individual textures and packages.
 5. If you play on another PC, copy the generated `.VQT` files into the
@@ -56,10 +67,10 @@ run `UVQCONV-WIN10.BAT -t4 "D:\Games\UnrealGold"`. The range is 1 to 64.
 ## Troubleshooting
 
 **No packages found.** Check the `scanning` path printed at startup.
-UVQConv scans `.utx`, `.u`, `.unr` and `.umx` files. For packages outside
-the game folder, check the `Paths=` entries under `[Core.System]` in
-`System\Unreal.ini`. If that file is absent, UVQConv reads
-`System\UnrealTournament.ini`. Relative paths start from `System`.
+UVQConv scans `.utx`, `.u`, `.unr`, `.umx` and `.dx` files. For packages outside
+the game folder, check the `Paths=` entries under `[Core.System]`. UVQConv
+reads the first available file in `System` in this order — `Unreal.ini`,
+`UnrealTournament.ini`, then `DeusEx.ini`. Relative paths start from `System`.
 
 **Output files missing.** Check the `output` path printed at startup.
 If UVQConv cannot find a game folder containing both `System` and

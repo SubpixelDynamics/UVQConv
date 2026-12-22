@@ -33,6 +33,26 @@ def check(exe, root):
     assert not list((first / "System").iterdir()), "Unrelated installation changed"
 
 
+def deus_ex(exe, root):
+    target = game(root / "Deus Ex")
+    system = target / "System"
+    maps = target / "Maps"
+    maps.mkdir()
+    (maps / "00_Training.dx").write_bytes(make())
+    (maps / "Ignored.dxt").write_bytes(make())
+    extra = root / "Extra"
+    extra.mkdir()
+    (extra / "01_NYC_UNATCOIsland.DX").write_bytes(make())
+    (system / "DeusEx.ini").write_bytes(
+        b"[Core.System]\nPaths=..\\Maps\\*.dx\nPaths=..\\..\\Extra\\*.dx\n"
+    )
+    result = run([exe, "-t2", target], cwd=root, capture_output=True, check=True)
+    assert b"Packages: 2 read, 0 failed" in result.stdout, result.stdout
+    assert {p.name for p in system.glob("*.VQT")} == {
+        "00_Training.Group.Patch.VQT", "01_NYC_UNATCOIsland.Group.Patch.VQT"
+    }
+
+
 def external(exe, root, ini):
     target = game(root / "Game")
     system = target / "System"
@@ -52,7 +72,7 @@ def external(exe, root, ini):
 
 for arch in ("x86", "x64"):
     exe = Path("UVQConv-" + arch + ".exe").resolve()
-    for fn, args in [(check, ()), (diagnostics, ()), (external, ("Unreal.ini",)),
+    for fn, args in [(check, ()), (deus_ex, ()), (diagnostics, ()), (external, ("Unreal.ini",)),
                      (external, ("UnrealTournament.ini",))]:
         with TemporaryDirectory() as tmp:
             fn(exe, Path(tmp), *args)
